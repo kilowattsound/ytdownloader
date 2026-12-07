@@ -21,3 +21,6 @@ build/
 
 # Local tests
 tests/
+
+# Local UI design system reference
+monolith-ui-v2/
