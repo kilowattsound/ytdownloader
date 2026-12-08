@@ -7,13 +7,18 @@ A command-line YouTube downloader with rich formatting (Pure Python).
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
 import importlib.util
 import json
+import math
+import mimetypes
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -23,10 +28,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 
-VERSION = "2.4.0"
+VERSION = "2.6.0"
 REPO_URL = "kilowattsound/ytdownloader"
 STARTUP_UPDATE_TIMEOUT = 4
+DEFAULT_WEB_PORT = 8765
+UI_SCALE_MIN = 0.75
+UI_SCALE_MAX = 2.0
+DEFAULT_UI_SCALE = 1.0
 
 ALLOWED_YOUTUBE_HOSTS = frozenset({
     "youtube.com",
@@ -62,8 +72,21 @@ MONOLITH_COLORS = {
     "textSecondary": "#B2BAC8",
     "textMuted": "#838C9E",
 }
+MONOLITH_METRICS = {
+    "scale": 1.0,
+    "minScale": UI_SCALE_MIN,
+    "maxScale": UI_SCALE_MAX,
+    "radius": 4,
+    "borderWidth": 1,
+    "telemetryHeight": 30,
+    "sidebarWidth": 230,
+}
+MONOLITH_TYPOGRAPHY = {
+    "mono": "JetBrains Mono",
+    "sans": "Inter",
+}
 CLASSIC_BORDER = "#4A5568"
-VALID_UI_MODES = ("classic", "monolith")
+VALID_UI_MODES = ("classic", "monolith", "web")
 
 # Lazy-loaded third-party references (populated in _load_third_party_modules)
 Console = None
@@ -383,6 +406,150 @@ def build_ssl_context():
         return ssl.create_default_context()
 
 
+def clamp_ui_scale(scale, min_scale=UI_SCALE_MIN, max_scale=UI_SCALE_MAX):
+    """Clamp UI scale factor cleanly to [min_scale, max_scale] rounded to 2 decimals."""
+    lo = min(min_scale, max_scale)
+    hi = max(min_scale, max_scale)
+    try:
+        val = float(scale)
+    except (TypeError, ValueError):
+        return DEFAULT_UI_SCALE
+    if not math.isfinite(val):
+        return DEFAULT_UI_SCALE
+    return round(max(lo, min(hi, val)), 2)
+
+
+def format_playlist_items_range(start=0, end=0):
+    """Build yt-dlp playlist_items range string from optional 1-based start/end bounds."""
+    try:
+        s = max(0, int(start or 0))
+    except (TypeError, ValueError):
+        s = 0
+    try:
+        e = max(0, int(end or 0))
+    except (TypeError, ValueError):
+        e = 0
+    if s <= 0 and e <= 0:
+        return None
+    if s > 0 and e > 0:
+        return f"{s}:{max(s, e)}"
+    if s > 0:
+        return f"{s}:"
+    return f"1:{e}"
+
+
+def load_monolith_ui_package(base_dir=None):
+    """Safely load installed or local monolith-ui-v2 Python package if present."""
+    try:
+        import monolith_ui
+        if monolith_ui is not None:
+            return monolith_ui
+    except Exception:
+        pass
+
+    candidates = []
+    env_dir = os.environ.get("MONOLITH_UI_DIR")
+    if env_dir:
+        env_path = Path(env_dir).expanduser()
+        candidates.extend([env_path, env_path / "packages" / "python"])
+    root = Path(base_dir) if base_dir is not None else Path(os.path.realpath(__file__)).parent
+    candidates.append(root / "monolith-ui-v2" / "packages" / "python")
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if (resolved / "monolith_ui" / "__init__.py").is_file():
+                resolved_str = str(resolved)
+                if resolved_str not in sys.path:
+                    sys.path.insert(0, resolved_str)
+                import monolith_ui
+                return monolith_ui
+        except Exception:
+            continue
+    return None
+
+
+def _sync_monolith_tokens():
+    """Sync design tokens from local/installed monolith_ui package when available."""
+    pkg = load_monolith_ui_package()
+    if pkg is None:
+        return
+    try:
+        pkg_colors = getattr(pkg, "COLORS", None)
+        if isinstance(pkg_colors, dict):
+            for k, v in pkg_colors.items():
+                if k in MONOLITH_COLORS and isinstance(v, str) and v:
+                    MONOLITH_COLORS[k] = v
+        pkg_metrics = getattr(pkg, "METRICS", None)
+        if isinstance(pkg_metrics, dict):
+            MONOLITH_METRICS.update(pkg_metrics)
+        pkg_typo = getattr(pkg, "TYPOGRAPHY", None)
+        if isinstance(pkg_typo, dict):
+            MONOLITH_TYPOGRAPHY.update(pkg_typo)
+    except Exception:
+        pass
+
+
+_sync_monolith_tokens()
+
+
+def get_monolith_system_metrics(base_dir=None):
+    """Return cross-OS telemetry dict via monolith_ui.telemetry or None if unavailable."""
+    pkg = load_monolith_ui_package(base_dir=base_dir)
+    if pkg is None:
+        return None
+    try:
+        from monolith_ui import telemetry as _mono_telemetry
+        metrics = _mono_telemetry.get_system_metrics()
+        if metrics is None:
+            return None
+        data = metrics.to_dict() if hasattr(metrics, "to_dict") else dict(metrics)
+        return {
+            "mem_used_gb": float(data.get("mem_used_gb", 0.0)),
+            "mem_total_gb": float(data.get("mem_total_gb", 0.0)),
+            "mem_percent": float(data.get("mem_percent", 0.0)),
+            "load_1m": float(data.get("load_1m", 0.0)),
+        }
+    except Exception:
+        return None
+
+
+def find_monolith_web_static_dir(base_dir=None):
+    """Locate monolith-ui-v2 static assets (monolith.css / monolith.js) if present."""
+    candidates = []
+    env_dir = os.environ.get("MONOLITH_UI_DIR")
+    if env_dir:
+        env_path = Path(env_dir).expanduser()
+        candidates.extend([
+            env_path,
+            env_path / "packages" / "python" / "monolith_ui" / "static",
+            env_path / "packages" / "web",
+        ])
+
+    if base_dir is None:
+        pkg = load_monolith_ui_package()
+        if pkg is not None and hasattr(pkg, "get_static_dir"):
+            try:
+                candidates.append(Path(pkg.get_static_dir()))
+            except Exception:
+                pass
+
+    root = Path(base_dir) if base_dir is not None else Path(os.path.realpath(__file__)).parent
+    candidates.extend([
+        root / "monolith-ui-v2" / "packages" / "python" / "monolith_ui" / "static",
+        root / "monolith-ui-v2" / "packages" / "web",
+    ])
+
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if (resolved / "monolith.css").is_file() and (resolved / "monolith.js").is_file():
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
 def fetch_module_updates(timeout=10, ignore_errors=False):
     """Query PyPI concurrently for newer versions of managed packages."""
     ssl_ctx = build_ssl_context()
@@ -512,6 +679,33 @@ def is_youtube_auth_error(exc):
             "confirm you\u2019re not a bot",
         )
     )
+
+
+def is_safari_permission_error(exc):
+    """Return True if an exception indicates macOS blocked Safari cookie access."""
+    msg = str(exc).lower()
+    if "cookies.binarycookies" in msg:
+        return True
+    return "com.apple.safari" in msg and (
+        "operation not permitted" in msg or "permission denied" in msg
+    )
+
+
+def shorten_display_path(path, max_len=24):
+    """Shorten a filesystem path with ~ and middle ellipsis for compact UI panels."""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    home = str(Path.home())
+    if text == home:
+        text = "~"
+    elif text.startswith(home + os.sep):
+        text = "~" + text[len(home):]
+    if max_len < 5 or len(text) <= max_len:
+        return text
+    head_len = max(2, (max_len - 1) // 2)
+    tail_len = max(2, max_len - 1 - head_len)
+    return text[:head_len] + "…" + text[-tail_len:]
 
 
 def apply_cookie_opts(opts, cookie_browser=None, cookie_file=None):
@@ -873,6 +1067,12 @@ Select:focus SelectCurrent {{
     border: solid {c['accent']};
 }}
 
+SelectOverlay {{
+    background: {c['surface']};
+    border: solid {c['accent']};
+    color: {c['textPrimary']};
+}}
+
 .btn-row {{
     height: auto;
     margin-bottom: 1;
@@ -956,8 +1156,16 @@ Switch {{
     border: solid {c['border']};
 }}
 
+Switch > .switch--slider {{
+    color: {c['textMuted']};
+}}
+
 Switch.-on {{
     border: solid {c['active']};
+}}
+
+Switch.-on > .switch--slider {{
+    color: {c['active']};
 }}
 
 DataTable {{
@@ -966,6 +1174,58 @@ DataTable {{
     border: solid {c['border']};
     height: 18;
     margin-bottom: 1;
+}}
+
+DataTable > .datatable--header {{
+    background: {c['elevated']};
+    color: {c['accent']};
+    text-style: bold;
+}}
+
+DataTable > .datatable--cursor {{
+    background: {c['elevated']};
+    color: {c['textPrimary']};
+    text-style: bold;
+}}
+
+DataTable > .datatable--hover {{
+    background: {c['surface']};
+}}
+
+.pill-note {{
+    color: {c['hardware']};
+    margin-bottom: 1;
+}}
+
+#console-header {{
+    height: 1;
+    align: left middle;
+    margin-bottom: 0;
+}}
+
+#console-header.hidden {{
+    display: none;
+}}
+
+#console-header-title {{
+    color: {c['textMuted']};
+    text-style: bold;
+    width: 1fr;
+}}
+
+#btn-clear-log {{
+    height: 1;
+    min-width: 9;
+    border: none;
+    background: {c['elevated']};
+    color: {c['textSecondary']};
+    padding: 0 1;
+    margin-right: 0;
+}}
+
+#btn-clear-log:hover {{
+    background: {c['border']};
+    color: {c['danger']};
 }}
 
 #bottom-dock {{
@@ -1218,7 +1478,7 @@ TRANSLATIONS = {
         "tui_status_error": "ERROR",
         "tui_status_cancelled": "CANCELLED",
         "tui_console_title": "MONOLITH TELEMETRY LOG",
-        "tui_shortcuts_hint": "F1-F7 Views  •  Ctrl+L Console  •  Ctrl+Q Quit",
+        "tui_shortcuts_hint": "F1–F7  Views\nCtrl+L Console\nCtrl+Q Quit",
         "tui_update_banner_app": "App update v{} available!",
         "tui_update_banner_libs": "Library updates available: {}",
         "tui_apply_app_update": "Update App",
@@ -1229,14 +1489,54 @@ TRANSLATIONS = {
         "ui_mode": "Interface Mode",
         "ui_mode_classic": "Classic (Rich)",
         "ui_mode_monolith": "Monolith TUI (Textual)",
+        "ui_mode_web": "Monolith Web UI (Browser)",
         "ui_mode_switched": "Switched interface to {}.",
+        "web_server_started": "Monolith Web UI running at {}",
+        "web_server_stop_hint": "Press Ctrl+C in terminal or click Shutdown in browser to stop.",
+        "web_switching_ui": "Switching interface to {}...",
+        "web_btn_shutdown": "Shutdown",
+        "web_bulk_urls_label": "Paste YouTube URLs (one per line)",
+        "web_framework_loaded": "Framework: monolith-ui-v2 (local)",
+        "web_framework_fallback": "Framework: built-in Monolith fallback",
+        "web_switch_now": "Save & Switch",
+        "web_ui_scale": "UI Scale",
+        "web_ui_scale_reset": "Reset 100%",
+        "web_mode_standard": "Mode: Standard",
+        "web_mode_expert": "Mode: Expert",
+        "web_sys_telemetry": "System Telemetry",
+        "web_sys_memory": "Memory",
+        "web_sys_load": "CPU Load (1m)",
+        "web_tab_paste": "Paste URLs",
+        "web_tab_file": "Local .txt File",
+        "web_tab_general": "General & Scale",
+        "web_tab_auth_updates": "Cookies & Updates",
+        "web_pl_range_note": "Expert: Playlist Item Range (0 = all)",
+        "web_pl_start": "Start #",
+        "web_pl_end": "End #",
+        "web_confirm_shutdown_title": "Shutdown Web Server",
+        "web_confirm_shutdown_msg": "Stop the local Monolith Web UI server and cancel any active download?",
+        "web_confirm_clear_title": "Clear Download History",
+        "web_fonts_offline": "Offline Fonts: Inter + JetBrains Mono",
+        "web_fonts_system": "Fonts: System Fallback",
+        "web_history_hint": "Click any row to load its URL into Video or Audio.",
+        "safari_permission_hint": "macOS blocked Safari cookie access. Grant Full Disk Access to Terminal in System Settings -> Privacy & Security, or switch to Chrome/Firefox/cookies.txt in Settings.",
+        "tui_btn_clear_log": "Clear",
+        "tui_btn_load_url": "Load Selected URL",
+        "tui_btn_uninstall": "Uninstall",
+        "tui_playlist_format": "Playlist Format",
+        "tui_console_header": "▸ TELEMETRY LOG",
+        "tui_history_loaded": "Loaded URL from history.",
+        "tui_history_empty_sel": "Select a history row first.",
+        "tui_audio_tag_on": "Auto-Tagging: ON (Title, Artist & Cover)",
+        "tui_audio_tag_off": "Auto-Tagging: OFF",
+        "tui_audio_wav_hint": "WAV format: metadata tags only (no embedded cover art)",
         "about_text": f"""
 Version: {VERSION} (Pure Python Edition)
 Author: Terminal Edition
 Powered by: yt-dlp, rich, textual, static-ffmpeg, and mutagen
 
 * Features:
-  • Full-screen Monolith v2 TUI & classic scrolling terminal mode (--classic)
+  • Three UI modes: Classic (--classic), Monolith TUI (--tui), and Monolith Web UI (--web)
   • Download videos in multiple qualities (4K, 1080p, 720p, etc.)
   • Extract audio as MP3, M4A, FLAC, or WAV with auto-tagging
   • Download entire playlists and bulk URL lists
@@ -1252,7 +1552,7 @@ Powered by: yt-dlp, rich, textual, static-ffmpeg, and mutagen
 [⚙] Installation:
   Install globally from Settings -> Install to System
   or install as a package via: pip install .
-  After installation, simply run: youtube (classic mode: youtube --classic)
+  After installation, run: youtube (or youtube --tui / youtube --web / youtube --classic)
 
 💡 Support:
   https://github.com/yt-dlp/yt-dlp
@@ -1425,7 +1725,7 @@ Powered by: yt-dlp, rich, textual, static-ffmpeg, and mutagen
         "tui_status_error": "ОШИБКА",
         "tui_status_cancelled": "ОТМЕНЕНО",
         "tui_console_title": "ЖУРНАЛ ТЕЛЕМЕТРИИ MONOLITH",
-        "tui_shortcuts_hint": "F1-F7 Разделы  •  Ctrl+L Консоль  •  Ctrl+Q Выход",
+        "tui_shortcuts_hint": "F1–F7  Разделы\nCtrl+L Консоль\nCtrl+Q Выход",
         "tui_update_banner_app": "Доступно обновление приложения v{}!",
         "tui_update_banner_libs": "Доступны обновления библиотек: {}",
         "tui_apply_app_update": "Обновить",
@@ -1436,14 +1736,54 @@ Powered by: yt-dlp, rich, textual, static-ffmpeg, and mutagen
         "ui_mode": "Режим интерфейса",
         "ui_mode_classic": "Классический (Rich)",
         "ui_mode_monolith": "Monolith TUI (Textual)",
+        "ui_mode_web": "Monolith Web UI (Браузер)",
         "ui_mode_switched": "Интерфейс переключён на {}.",
+        "web_server_started": "Monolith Web UI запущен по адресу {}",
+        "web_server_stop_hint": "Нажмите Ctrl+C в терминале или «Завершить» в браузере для остановки.",
+        "web_switching_ui": "Переключение интерфейса на {}...",
+        "web_btn_shutdown": "Завершить",
+        "web_bulk_urls_label": "Вставьте ссылки YouTube (по одной на строку)",
+        "web_framework_loaded": "Фреймворк: monolith-ui-v2 (локальный)",
+        "web_framework_fallback": "Фреймворк: встроенный Monolith fallback",
+        "web_switch_now": "Сохранить и переключить",
+        "web_ui_scale": "Масштаб интерфейса",
+        "web_ui_scale_reset": "Сброс 100%",
+        "web_mode_standard": "Режим: Стандарт",
+        "web_mode_expert": "Режим: Эксперт",
+        "web_sys_telemetry": "Системная телеметрия",
+        "web_sys_memory": "Память",
+        "web_sys_load": "Нагрузка CPU (1м)",
+        "web_tab_paste": "Вставить ссылки",
+        "web_tab_file": "Локальный .txt файл",
+        "web_tab_general": "Основные и масштаб",
+        "web_tab_auth_updates": "Cookies и обновления",
+        "web_pl_range_note": "Эксперт: диапазон элементов плейлиста (0 = все)",
+        "web_pl_start": "С №",
+        "web_pl_end": "По №",
+        "web_confirm_shutdown_title": "Остановить веб-сервер",
+        "web_confirm_shutdown_msg": "Остановить локальный веб-сервер Monolith и отменить активную загрузку?",
+        "web_confirm_clear_title": "Очистить историю загрузок",
+        "web_fonts_offline": "Офлайн-шрифты: Inter + JetBrains Mono",
+        "web_fonts_system": "Шрифты: системные",
+        "web_history_hint": "Нажмите на строку, чтобы загрузить URL в раздел Видео или Аудио.",
+        "safari_permission_hint": "macOS заблокировала доступ к cookies Safari. Выдайте Терминалу «Полный доступ к диску» в Системных настройках -> Конфиденциальность и безопасность или выберите Chrome/Firefox/cookies.txt в Настройках.",
+        "tui_btn_clear_log": "Очистить",
+        "tui_btn_load_url": "Загрузить выбранный URL",
+        "tui_btn_uninstall": "Удалить",
+        "tui_playlist_format": "Формат плейлиста",
+        "tui_console_header": "▸ ЖУРНАЛ ТЕЛЕМЕТРИИ",
+        "tui_history_loaded": "URL загружен из истории.",
+        "tui_history_empty_sel": "Сначала выберите строку в истории.",
+        "tui_audio_tag_on": "Авто-теги: ВКЛ (Название, Исполнитель, Обложка)",
+        "tui_audio_tag_off": "Авто-теги: ВЫКЛ",
+        "tui_audio_wav_hint": "Формат WAV: только метаданные (без встроенной обложки)",
         "about_text": f"""
 Версия: {VERSION} (Pure Python Edition)
 Автор: Terminal Edition
 Работает на: yt-dlp, rich, textual, static-ffmpeg и mutagen
 
 * Возможности:
-  • Полноэкранный интерфейс Monolith v2 и классический режим (--classic)
+  • Три режима интерфейса: Классический (--classic), Monolith TUI (--tui) и Monolith Web UI (--web)
   • Скачивание видео в разных качествах (4K, 1080p, 720p и т.д.)
   • Извлечение аудио в MP3, M4A, FLAC и WAV с авто-тегами
   • Скачивание целых плейлистов и списков URL из файла
@@ -1459,7 +1799,7 @@ Powered by: yt-dlp, rich, textual, static-ffmpeg, and mutagen
 [⚙] Установка:
   Установите глобально: Настройки -> Установить в систему
   или как пакет: pip install .
-  После установки запустите: youtube (классический режим: youtube --classic)
+  После установки запустите: youtube (или youtube --tui / youtube --web / youtube --classic)
 
 💡 Поддержка:
   https://github.com/yt-dlp/yt-dlp
@@ -1483,6 +1823,7 @@ class TerminalYouTubeDownloader:
         cookie_browser=None,
         cookie_file=None,
         ui_mode=None,
+        ui_scale=None,
     ):
         self.download_path = download_path or get_default_download_path()
         os.makedirs(self.download_path, exist_ok=True)
@@ -1510,6 +1851,7 @@ class TerminalYouTubeDownloader:
         self.cookie_browser = None
         self.cookie_file = None
         self.ui_mode = "classic"
+        self.ui_scale = DEFAULT_UI_SCALE
         self._switch_ui_requested = None
         self._startup_checked = False
         self._last_info_auth_error = False
@@ -1526,6 +1868,8 @@ class TerminalYouTubeDownloader:
             self.cookie_browser = None
         if ui_mode in VALID_UI_MODES:
             self.ui_mode = ui_mode
+        if ui_scale is not None:
+            self.ui_scale = clamp_ui_scale(ui_scale)
         if check_deps:
             self.check_dependencies()
 
@@ -1589,6 +1933,12 @@ class TerminalYouTubeDownloader:
             self.cookie_file = config.get("cookie_file") or None
             saved_ui = config.get("ui_mode", "classic")
             self.ui_mode = saved_ui if saved_ui in VALID_UI_MODES else "classic"
+            if "ui_scale" in config:
+                self.ui_scale = clamp_ui_scale(config.get("ui_scale"))
+            else:
+                env_scale = os.environ.get("MONOLITH_UI_SCALE", "").strip()
+                if env_scale:
+                    self.ui_scale = clamp_ui_scale(env_scale)
         except (OSError, json.JSONDecodeError, TypeError) as exc:
             self.print_color(f"⚠ Failed to load config: {exc}", "yellow")
 
@@ -1602,6 +1952,7 @@ class TerminalYouTubeDownloader:
             "cookie_browser": self.cookie_browser,
             "cookie_file": self.cookie_file,
             "ui_mode": self.ui_mode,
+            "ui_scale": self.ui_scale,
         }
         try:
             atomic_write_text(self.config_file, json.dumps(config, indent=2, ensure_ascii=False))
@@ -1728,7 +2079,9 @@ class TerminalYouTubeDownloader:
             ):
                 return self.extract_video_metadata(url)
         except Exception as exc:
-            if is_youtube_auth_error(exc):
+            if is_safari_permission_error(exc):
+                self.print_color(f"✖ {self._t('safari_permission_hint')}", "red")
+            elif is_youtube_auth_error(exc):
                 self._last_info_auth_error = True
                 self.print_color(f"✖ {self._t('youtube_auth_hint')}", "red")
             else:
@@ -1869,7 +2222,9 @@ class TerminalYouTubeDownloader:
             return 0
         except Exception as exc:
             self.print_color(f"✖ Error: {exc}", "red")
-            if is_youtube_auth_error(exc):
+            if is_safari_permission_error(exc):
+                self.print_color(f"ℹ {self._t('safari_permission_hint')}", "yellow")
+            elif is_youtube_auth_error(exc):
                 self.print_color(f"ℹ {self._t('youtube_auth_hint')}", "yellow")
             return 1
 
@@ -2212,7 +2567,9 @@ class TerminalYouTubeDownloader:
             self.save_to_history(url, "video", f"playlist ({video_count})", pl_meta["title"])
         except Exception as exc:
             self.print_color(f"\n✖ {self._t('download_failed')} {exc}", "red")
-            if is_youtube_auth_error(exc):
+            if is_safari_permission_error(exc):
+                self.print_color(f"ℹ {self._t('safari_permission_hint')}", "yellow")
+            elif is_youtube_auth_error(exc):
                 self.print_color(f"ℹ {self._t('youtube_auth_hint')}", "yellow")
 
         self._pause()
@@ -2319,7 +2676,11 @@ class TerminalYouTubeDownloader:
 
     def _format_ui_mode(self):
         """Return localized label for the active interface mode."""
-        return self._t("ui_mode_monolith") if self.ui_mode == "monolith" else self._t("ui_mode_classic")
+        if self.ui_mode == "monolith":
+            return self._t("ui_mode_monolith")
+        if self.ui_mode == "web":
+            return self._t("ui_mode_web")
+        return self._t("ui_mode_classic")
 
     def show_settings(self):
         """Display and interactively edit application settings in a loop."""
@@ -2440,18 +2801,25 @@ class TerminalYouTubeDownloader:
                 self.print_color(f"\n{self._t('ui_mode')}:", "cyan")
                 self.console.print(f"  1. {_safe_escape(self._t('ui_mode_classic'))}")
                 self.console.print(f"  2. {_safe_escape(self._t('ui_mode_monolith'))}")
+                self.console.print(f"  3. {_safe_escape(self._t('ui_mode_web'))}")
+                default_ui_choice = "1"
+                if self.ui_mode == "monolith":
+                    default_ui_choice = "2"
+                elif self.ui_mode == "web":
+                    default_ui_choice = "3"
                 ui_choice = Prompt.ask(
                     _safe_escape(self._t("select_option")),
-                    choices=["1", "2"],
-                    default="1" if self.ui_mode == "classic" else "2",
+                    choices=["1", "2", "3"],
+                    default=default_ui_choice,
                 )
-                new_ui = "classic" if ui_choice == "1" else "monolith"
+                ui_map = {"1": "classic", "2": "monolith", "3": "web"}
+                new_ui = ui_map[ui_choice]
                 self.ui_mode = new_ui
                 self.save_config()
                 self.print_color(f"✔ {self._t('ui_mode_switched').format(self._format_ui_mode())}", "green")
                 time.sleep(0.8)
-                if new_ui == "monolith":
-                    self._switch_ui_requested = "monolith"
+                if new_ui != "classic":
+                    self._switch_ui_requested = new_ui
                     return
             elif choice == "9":
                 self.install_to_system()
@@ -2895,26 +3263,58 @@ def _create_monolith_tui_app(backend):
             self.backend = dl_backend
             self.current_view = "view-video"
             self.job_running = False
+            self._update_check_running = False
+            self._updating_selects = False
             self.cancel_event = threading.Event()
             self.speed_samples = []
             self.video_info_cache = None
             self.audio_info_cache = None
             self.playlist_meta_cache = None
+            self._history_rows = []
             self.pending_app_update = None
             self.pending_module_updates = {}
 
         def _t(self, key):
             return self.backend._t(key)
 
+        def _safe_ui(self, fn, *args, **kwargs):
+            """Dispatch a UI update safely from a background worker thread."""
+            if not self.is_running:
+                return
+            try:
+                self.call_from_thread(fn, *args, **kwargs)
+            except RuntimeError:
+                pass
+
+        def _footer_text(self):
+            c = MONOLITH_COLORS
+            short_path = shorten_display_path(self.backend.download_path, 24)
+            return f"[{c['textSecondary']}]{_safe_escape(short_path)}[/]\n[{c['textMuted']}]{_safe_escape(self._t('tui_shortcuts_hint'))}[/]"
+
+        def _audio_tag_hint(self, audio_fmt="mp3"):
+            if not self.backend.embed_metadata:
+                return self._t("tui_audio_tag_off")
+            if audio_fmt not in EMBED_THUMBNAIL_FORMATS:
+                return self._t("tui_audio_wav_hint")
+            return self._t("tui_audio_tag_on")
+
         def _telemetry_summary(self):
             c = MONOLITH_COLORS
             cookie_badge = self.backend.cookie_browser or ("file" if self.backend.cookie_file else "none")
             ff_color = c["active"] if self.backend.ffmpeg_available else c["danger"]
             ff_badge = "OK" if self.backend.ffmpeg_available else "MISSING"
+            sys_part = ""
+            sys_m = get_monolith_system_metrics()
+            if sys_m and sys_m.get("mem_total_gb", 0) > 0:
+                sys_part = (
+                    f"[{c['textMuted']}]MEM[/] "
+                    f"[{c['hardware']}]{sys_m['mem_used_gb']:.1f}/{sys_m['mem_total_gb']:.1f}G[/]   "
+                )
             return (
                 f"[{c['active']}]●[/] [{c['textMuted']}]YT-DLP[/] [{c['textPrimary']}]{_safe_escape(self.backend.ytdlp_version)}[/]   "
                 f"[{ff_color}]●[/] [{c['textMuted']}]FFMPEG[/] [{ff_color}]{ff_badge}[/]   "
                 f"[{c['hardware']}]●[/] [{c['textMuted']}]COOKIES[/] [{c['hardware']}]{_safe_escape(cookie_badge)}[/]   "
+                f"{sys_part}"
                 f"[{c['textMuted']}]LANG[/] [{c['accent']}]{_safe_escape(self.backend.language.upper())}[/]"
             )
 
@@ -2930,10 +3330,7 @@ def _create_monolith_tui_app(backend):
                         classes = "nav-btn nav-active" if view_id == "view-video" else "nav-btn"
                         yield Button(self._t(label_key), id=btn_id, classes=classes)
                     yield Static("", id="sidebar-spacer")
-                    yield Static(
-                        f"{self.backend.download_path}\n{self._t('tui_shortcuts_hint')}",
-                        id="sidebar-footer",
-                    )
+                    yield Static(self._footer_text(), id="sidebar-footer")
 
                 with Vertical(id="main-area"):
                     with Horizontal(id="update-banner", classes="hidden"):
@@ -2962,20 +3359,20 @@ def _create_monolith_tui_app(backend):
                                     yield Button(self._t("tui_btn_cancel"), id="btn-video-cancel", classes="btn-danger", disabled=True)
                             with Vertical(classes="panel-card"):
                                 yield Static(self._t("video_info").upper(), id="lbl-video-info-head", classes="section-heading")
-                                yield Static("—", id="video-info-title", classes="info-title")
+                                yield Static("—", id="video-info-title", classes="info-title", markup=False)
                                 with Horizontal(classes="metric-grid"):
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_channel").upper(), id="lbl-v-m-ch", classes="metric-k")
-                                        yield Static("—", id="video-m-channel", classes="metric-v-hw")
+                                        yield Static("—", id="video-m-channel", classes="metric-v-hw", markup=False)
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_duration").upper(), id="lbl-v-m-dur", classes="metric-k")
-                                        yield Static("—", id="video-m-duration", classes="metric-v-accent")
+                                        yield Static("—", id="video-m-duration", classes="metric-v-accent", markup=False)
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_views").upper(), id="lbl-v-m-views", classes="metric-k")
-                                        yield Static("—", id="video-m-views", classes="metric-v-active")
+                                        yield Static("—", id="video-m-views", classes="metric-v-active", markup=False)
                                     with Vertical(classes="metric-tile-last"):
                                         yield Static(self._t("col_upload_date").upper(), id="lbl-v-m-date", classes="metric-k")
-                                        yield Static("—", id="video-m-date", classes="metric-v-primary")
+                                        yield Static("—", id="video-m-date", classes="metric-v-primary", markup=False)
 
                         # 2. Audio view
                         with VerticalScroll(id="view-audio", classes="view-scroll"):
@@ -2992,25 +3389,26 @@ def _create_monolith_tui_app(backend):
                                     allow_blank=False,
                                     id="audio-format-select",
                                 )
+                                yield Static(self._audio_tag_hint("mp3"), id="audio-tag-note", classes="pill-note", markup=False)
                                 with Horizontal(classes="btn-row"):
                                     yield Button(self._t("tui_btn_download"), id="btn-audio-download", classes="btn-primary")
                                     yield Button(self._t("tui_btn_cancel"), id="btn-audio-cancel", classes="btn-danger", disabled=True)
                             with Vertical(classes="panel-card"):
                                 yield Static(self._t("video_info").upper(), id="lbl-audio-info-head", classes="section-heading")
-                                yield Static("—", id="audio-info-title", classes="info-title")
+                                yield Static("—", id="audio-info-title", classes="info-title", markup=False)
                                 with Horizontal(classes="metric-grid"):
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_channel").upper(), id="lbl-a-m-ch", classes="metric-k")
-                                        yield Static("—", id="audio-m-channel", classes="metric-v-hw")
+                                        yield Static("—", id="audio-m-channel", classes="metric-v-hw", markup=False)
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_duration").upper(), id="lbl-a-m-dur", classes="metric-k")
-                                        yield Static("—", id="audio-m-duration", classes="metric-v-accent")
+                                        yield Static("—", id="audio-m-duration", classes="metric-v-accent", markup=False)
                                     with Vertical(classes="metric-tile"):
                                         yield Static(self._t("col_views").upper(), id="lbl-a-m-views", classes="metric-k")
-                                        yield Static("—", id="audio-m-views", classes="metric-v-active")
+                                        yield Static("—", id="audio-m-views", classes="metric-v-active", markup=False)
                                     with Vertical(classes="metric-tile-last"):
                                         yield Static(self._t("col_upload_date").upper(), id="lbl-a-m-date", classes="metric-k")
-                                        yield Static("—", id="audio-m-date", classes="metric-v-primary")
+                                        yield Static("—", id="audio-m-date", classes="metric-v-primary", markup=False)
 
                         # 3. Playlist view
                         with VerticalScroll(id="view-playlist", classes="view-scroll"):
@@ -3020,10 +3418,17 @@ def _create_monolith_tui_app(backend):
                                 with Horizontal(classes="url-row"):
                                     yield Input(placeholder="https://www.youtube.com/playlist?list=...", id="pl-url-input")
                                     yield Button(self._t("tui_btn_inspect"), id="btn-pl-inspect")
+                                yield Static(self._t("tui_playlist_format"), id="lbl-pl-fmt", classes="field-label")
+                                yield Select(
+                                    [(self._t("bulk_video_best"), "video"), (self._t("bulk_audio_mp3"), "audio")],
+                                    value="video",
+                                    allow_blank=False,
+                                    id="pl-format-select",
+                                )
                                 with Horizontal(classes="btn-row"):
                                     yield Button(self._t("tui_btn_download"), id="btn-pl-download", classes="btn-primary")
                                     yield Button(self._t("tui_btn_cancel"), id="btn-pl-cancel", classes="btn-danger", disabled=True)
-                                yield Static("—", id="pl-info-box", classes="muted-note")
+                                yield Static("—", id="pl-info-box", classes="muted-note", markup=False)
 
                         # 4. Bulk view
                         with VerticalScroll(id="view-bulk", classes="view-scroll"):
@@ -3041,14 +3446,15 @@ def _create_monolith_tui_app(backend):
                                 with Horizontal(classes="btn-row"):
                                     yield Button(self._t("tui_btn_start_bulk"), id="btn-bulk-start", classes="btn-primary")
                                     yield Button(self._t("tui_btn_cancel"), id="btn-bulk-cancel", classes="btn-danger", disabled=True)
-                                yield Static("—", id="bulk-status-box", classes="muted-note")
+                                yield Static("—", id="bulk-status-box", classes="muted-note", markup=False)
 
                         # 5. History view
                         with VerticalScroll(id="view-history", classes="view-scroll"):
                             with Vertical(classes="panel-card"):
                                 yield Static(self._t("history_title").upper(), id="lbl-hist-heading", classes="section-heading")
-                                yield DataTable(id="history-table")
+                                yield DataTable(id="history-table", cursor_type="row")
                                 with Horizontal(classes="btn-row"):
+                                    yield Button(self._t("tui_btn_load_url"), id="btn-hist-load", classes="btn-primary")
                                     yield Button(self._t("tui_btn_refresh"), id="btn-hist-refresh")
                                     yield Button(self._t("tui_btn_clear_history"), id="btn-hist-clear", classes="btn-danger")
 
@@ -3067,6 +3473,7 @@ def _create_monolith_tui_app(backend):
                                     [
                                         (self._t("ui_mode_classic"), "classic"),
                                         (self._t("ui_mode_monolith"), "monolith"),
+                                        (self._t("ui_mode_web"), "web"),
                                     ],
                                     value=self.backend.ui_mode,
                                     allow_blank=False,
@@ -3113,6 +3520,7 @@ def _create_monolith_tui_app(backend):
                                     value=self.backend.cookie_file or "",
                                     placeholder="/path/to/cookies.txt",
                                     id="settings-cookie-file",
+                                    classes="" if initial_cookie_src == "file" else "hidden",
                                 )
                                 yield Button(self._t("tui_btn_save"), id="btn-set-save-cookies", classes="btn-primary")
 
@@ -3121,39 +3529,52 @@ def _create_monolith_tui_app(backend):
                                     yield Button(self._t("check_updates"), id="btn-check-libs")
                                     yield Button(self._t("check_github"), id="btn-check-app")
                                     yield Button(self._t("install_system"), id="btn-install-sys", classes="btn-success")
+                                    yield Button(self._t("tui_btn_uninstall"), id="btn-uninstall-sys", classes="btn-danger")
 
                         # 7. About view
                         with VerticalScroll(id="view-about", classes="view-scroll"):
                             with Vertical(classes="panel-card"):
                                 yield Static(self._t("about").upper(), id="lbl-about-heading", classes="section-heading")
-                                yield Static(self._t("about_text"), id="about-body", classes="muted-note")
+                                yield Static(self._t("about_text"), id="about-body", classes="muted-note", markup=False)
 
             with Vertical(id="bottom-dock"):
                 with Horizontal(id="progress-strip"):
-                    yield Static(f"● {self._t('tui_status_idle')}", id="progress-status")
+                    yield Static(f"● {self._t('tui_status_idle')}", id="progress-status", classes="status-idle")
                     yield Static(render_segmented_bar(0, 30), id="progress-bar")
                     yield Static("0%  •  N/A  •  ETA: N/A", id="progress-meta")
                     yield Static(render_sparkline([], 24), id="progress-spark")
                     yield Button(self._t("tui_btn_toggle_log"), id="btn-toggle-console")
-                yield RichLog(id="console-drawer", wrap=True, highlight=False, markup=False)
+                with Horizontal(id="console-header"):
+                    yield Static(self._t("tui_console_header"), id="console-header-title")
+                    yield Button(self._t("tui_btn_clear_log"), id="btn-clear-log")
+                yield RichLog(id="console-drawer", wrap=True, highlight=False, markup=True)
 
         def on_mount(self):
             table = self.query_one("#history-table", DataTable)
             table.add_columns("#", self._t("col_title"), self._t("col_format"), self._t("col_quality"), self._t("col_date"))
             self._populate_history_table()
-            self._log(f"MONOLITH // YT-DOWNLOADER v{VERSION} ready ({self.backend.download_path})")
-            if self.backend.auto_check_updates:
+            self._log(f"MONOLITH // YT-DOWNLOADER v{VERSION} ready ({self.backend.download_path})", level="ok")
+            if self.backend.auto_check_updates and not self.backend._startup_checked:
+                self.backend._startup_checked = True
                 threading.Thread(target=self._run_startup_check_worker, daemon=True).start()
 
-        def _log(self, msg):
+        def _log(self, msg, level="info"):
+            c = MONOLITH_COLORS
+            level_color = {
+                "ok": c["active"],
+                "error": c["danger"],
+                "warn": c["accent"],
+                "info": c["hardware"],
+                "muted": c["textSecondary"],
+            }.get(level, c["textSecondary"])
             ts = datetime.now().strftime("%H:%M:%S")
-            self.query_one("#console-drawer", RichLog).write(f"[{ts}] {msg}")
+            self.query_one("#console-drawer", RichLog).write(
+                f"[{c['textMuted']}][{ts}][/] [{level_color}]{_safe_escape(msg)}[/]"
+            )
 
         def _refresh_telemetry(self):
             self.query_one("#telemetry-pill", Static).update(self._telemetry_summary())
-            self.query_one("#sidebar-footer", Static).update(
-                f"{self.backend.download_path}\n{self._t('tui_shortcuts_hint')}"
-            )
+            self.query_one("#sidebar-footer", Static).update(self._footer_text())
 
         def _set_job_state(self, running):
             self.job_running = running
@@ -3195,7 +3616,8 @@ def _create_monolith_tui_app(backend):
         def _populate_history_table(self):
             table = self.query_one("#history-table", DataTable)
             table.clear(columns=False)
-            for idx, item in enumerate(self.backend.load_history()[:50], 1):
+            self._history_rows = self.backend.load_history()[:50]
+            for idx, item in enumerate(self._history_rows, 1):
                 raw_title = item.get("title") or "Unknown"
                 title = raw_title[:52] + ("..." if len(raw_title) > 52 else "")
                 fmt_label = self._t("audio_label") if item.get("format") == "audio" else self._t("video_label")
@@ -3208,50 +3630,107 @@ def _create_monolith_tui_app(backend):
                 )
 
         def _apply_language_labels(self):
-            for view_id, btn_id, label_key in self.NAV_ITEMS:
-                self.query_one(f"#{btn_id}", Button).label = self._t(label_key)
-            self.query_one("#nav-ops-title", Static).update(self._t("tui_nav_operations"))
-            self.query_one("#lbl-video-heading", Static).update(self._t("download_video").upper())
-            self.query_one("#lbl-audio-heading", Static).update(self._t("download_audio").upper())
-            self.query_one("#lbl-pl-heading", Static).update(self._t("download_playlist").upper())
-            self.query_one("#lbl-bulk-heading", Static).update(self._t("bulk_download").upper())
-            self.query_one("#lbl-hist-heading", Static).update(self._t("history_title").upper())
-            self.query_one("#lbl-set-heading", Static).update(self._t("settings").upper())
-            self.query_one("#lbl-about-heading", Static).update(self._t("about").upper())
-            self.query_one("#about-body", Static).update(self._t("about_text"))
-            self.query_one("#btn-video-fetch", Button).label = self._t("tui_btn_fetch")
-            self.query_one("#btn-video-download", Button).label = self._t("tui_btn_download")
-            self.query_one("#btn-video-cancel", Button).label = self._t("tui_btn_cancel")
-            self.query_one("#btn-audio-fetch", Button).label = self._t("tui_btn_fetch")
-            self.query_one("#btn-audio-download", Button).label = self._t("tui_btn_download")
-            self.query_one("#btn-audio-cancel", Button).label = self._t("tui_btn_cancel")
-            self.query_one("#btn-pl-inspect", Button).label = self._t("tui_btn_inspect")
-            self.query_one("#btn-pl-download", Button).label = self._t("tui_btn_download")
-            self.query_one("#btn-pl-cancel", Button).label = self._t("tui_btn_cancel")
-            self.query_one("#btn-bulk-start", Button).label = self._t("tui_btn_start_bulk")
-            self.query_one("#btn-bulk-cancel", Button).label = self._t("tui_btn_cancel")
-            self.query_one("#btn-hist-refresh", Button).label = self._t("tui_btn_refresh")
-            self.query_one("#btn-hist-clear", Button).label = self._t("tui_btn_clear_history")
-            self.query_one("#btn-set-save-path", Button).label = self._t("tui_btn_save")
-            self.query_one("#btn-set-save-cookies", Button).label = self._t("tui_btn_save")
-            self.query_one("#btn-check-libs", Button).label = self._t("check_updates")
-            self.query_one("#btn-check-app", Button).label = self._t("check_github")
-            self.query_one("#btn-install-sys", Button).label = self._t("install_system")
-            self.query_one("#btn-toggle-console", Button).label = self._t("tui_btn_toggle_log")
-            self.query_one("#lbl-set-path", Static).update(self._t("download_path"))
-            self.query_one("#lbl-set-ui-mode", Static).update(self._t("ui_mode"))
-            self.query_one("#lbl-set-lang", Static).update(self._t("change_lang"))
-            self.query_one("#lbl-set-meta", Static).update(self._t("embed_metadata"))
-            self.query_one("#lbl-set-autoupd", Static).update(self._t("auto_check_updates"))
-            self.query_one("#lbl-set-cookie-head", Static).update(self._t("youtube_cookies").upper())
-            self.query_one("#lbl-set-cookie-note", Static).update(self._t("cookie_menu_note"))
-            self.query_one("#lbl-set-cookie-src", Static).update(self._t("tui_select_browser"))
-            for prefix in ("v", "a"):
-                self.query_one(f"#lbl-{prefix}-m-ch", Static).update(self._t("col_channel").upper())
-                self.query_one(f"#lbl-{prefix}-m-dur", Static).update(self._t("col_duration").upper())
-                self.query_one(f"#lbl-{prefix}-m-views", Static).update(self._t("col_views").upper())
-                self.query_one(f"#lbl-{prefix}-m-date", Static).update(self._t("col_upload_date").upper())
-            self._refresh_telemetry()
+            self._updating_selects = True
+            try:
+                for view_id, btn_id, label_key in self.NAV_ITEMS:
+                    self.query_one(f"#{btn_id}", Button).label = self._t(label_key)
+                self.query_one("#nav-ops-title", Static).update(self._t("tui_nav_operations"))
+                self.query_one("#lbl-video-heading", Static).update(self._t("download_video").upper())
+                self.query_one("#lbl-video-url", Static).update(self._t("enter_url"))
+                self.query_one("#lbl-video-quality", Static).update(self._t("select_quality"))
+                self.query_one("#lbl-video-info-head", Static).update(self._t("video_info").upper())
+                self.query_one("#lbl-audio-heading", Static).update(self._t("download_audio").upper())
+                self.query_one("#lbl-audio-url", Static).update(self._t("enter_url"))
+                self.query_one("#lbl-audio-fmt", Static).update(self._t("select_audio_format"))
+                self.query_one("#lbl-audio-info-head", Static).update(self._t("video_info").upper())
+                self.query_one("#lbl-pl-heading", Static).update(self._t("download_playlist").upper())
+                self.query_one("#lbl-pl-url", Static).update(self._t("enter_url"))
+                self.query_one("#lbl-pl-fmt", Static).update(self._t("tui_playlist_format"))
+                self.query_one("#lbl-bulk-heading", Static).update(self._t("bulk_download").upper())
+                self.query_one("#lbl-bulk-prompt", Static).update(self._t("bulk_file_prompt"))
+                self.query_one("#lbl-bulk-fmt", Static).update(self._t("bulk_select_format"))
+                self.query_one("#lbl-hist-heading", Static).update(self._t("history_title").upper())
+                self.query_one("#lbl-set-heading", Static).update(self._t("settings").upper())
+                self.query_one("#lbl-about-heading", Static).update(self._t("about").upper())
+                self.query_one("#about-body", Static).update(self._t("about_text"))
+                self.query_one("#btn-video-fetch", Button).label = self._t("tui_btn_fetch")
+                self.query_one("#btn-video-download", Button).label = self._t("tui_btn_download")
+                self.query_one("#btn-video-cancel", Button).label = self._t("tui_btn_cancel")
+                self.query_one("#btn-audio-fetch", Button).label = self._t("tui_btn_fetch")
+                self.query_one("#btn-audio-download", Button).label = self._t("tui_btn_download")
+                self.query_one("#btn-audio-cancel", Button).label = self._t("tui_btn_cancel")
+                self.query_one("#btn-pl-inspect", Button).label = self._t("tui_btn_inspect")
+                self.query_one("#btn-pl-download", Button).label = self._t("tui_btn_download")
+                self.query_one("#btn-pl-cancel", Button).label = self._t("tui_btn_cancel")
+                self.query_one("#btn-bulk-start", Button).label = self._t("tui_btn_start_bulk")
+                self.query_one("#btn-bulk-cancel", Button).label = self._t("tui_btn_cancel")
+                self.query_one("#btn-hist-load", Button).label = self._t("tui_btn_load_url")
+                self.query_one("#btn-hist-refresh", Button).label = self._t("tui_btn_refresh")
+                self.query_one("#btn-hist-clear", Button).label = self._t("tui_btn_clear_history")
+                self.query_one("#btn-set-save-path", Button).label = self._t("tui_btn_save")
+                self.query_one("#btn-set-save-cookies", Button).label = self._t("tui_btn_save")
+                self.query_one("#btn-check-libs", Button).label = self._t("check_updates")
+                self.query_one("#btn-check-app", Button).label = self._t("check_github")
+                self.query_one("#btn-install-sys", Button).label = self._t("install_system")
+                self.query_one("#btn-uninstall-sys", Button).label = self._t("tui_btn_uninstall")
+                self.query_one("#btn-toggle-console", Button).label = self._t("tui_btn_toggle_log")
+                self.query_one("#console-header-title", Static).update(self._t("tui_console_header"))
+                self.query_one("#btn-clear-log", Button).label = self._t("tui_btn_clear_log")
+                self.query_one("#btn-apply-app-upd", Button).label = self._t("tui_apply_app_update")
+                self.query_one("#btn-apply-lib-upd", Button).label = self._t("tui_apply_lib_updates")
+                self.query_one("#lbl-set-path", Static).update(self._t("download_path"))
+                self.query_one("#lbl-set-ui-mode", Static).update(self._t("ui_mode"))
+                self.query_one("#lbl-set-lang", Static).update(self._t("change_lang"))
+                self.query_one("#lbl-set-meta", Static).update(self._t("embed_metadata"))
+                self.query_one("#lbl-set-autoupd", Static).update(self._t("auto_check_updates"))
+                self.query_one("#lbl-set-cookie-head", Static).update(self._t("youtube_cookies").upper())
+                self.query_one("#lbl-set-cookie-note", Static).update(self._t("cookie_menu_note"))
+                self.query_one("#lbl-set-cookie-src", Static).update(self._t("tui_select_browser"))
+
+                audio_fmt = str(self.query_one("#audio-format-select", Select).value)
+                self.query_one("#audio-tag-note", Static).update(self._audio_tag_hint(audio_fmt))
+
+                for prefix in ("v", "a"):
+                    self.query_one(f"#lbl-{prefix}-m-ch", Static).update(self._t("col_channel").upper())
+                    self.query_one(f"#lbl-{prefix}-m-dur", Static).update(self._t("col_duration").upper())
+                    self.query_one(f"#lbl-{prefix}-m-views", Static).update(self._t("col_views").upper())
+                    self.query_one(f"#lbl-{prefix}-m-date", Static).update(self._t("col_upload_date").upper())
+
+                # Refresh localized Select options without triggering change handlers
+                ui_sel = self.query_one("#settings-ui-mode-select", Select)
+                ui_sel.set_options([
+                    (self._t("ui_mode_classic"), "classic"),
+                    (self._t("ui_mode_monolith"), "monolith"),
+                    (self._t("ui_mode_web"), "web"),
+                ])
+                ui_sel.value = self.backend.ui_mode
+
+                cookie_sel = self.query_one("#settings-cookie-select", Select)
+                cur_cookie_val = str(cookie_sel.value)
+                cookie_sel.set_options([
+                    (self._t("cookie_opt_none"), "none"),
+                    ("Chrome", "chrome"),
+                    ("Safari", "safari"),
+                    ("Firefox", "firefox"),
+                    ("Brave", "brave"),
+                    ("Edge", "edge"),
+                    (self._t("cookie_opt_file"), "file"),
+                ])
+                cookie_sel.value = cur_cookie_val
+
+                for fmt_sel_id in ("#bulk-format-select", "#pl-format-select"):
+                    fmt_sel = self.query_one(fmt_sel_id, Select)
+                    cur_fmt_val = str(fmt_sel.value)
+                    fmt_sel.set_options([(self._t("bulk_video_best"), "video"), (self._t("bulk_audio_mp3"), "audio")])
+                    fmt_sel.value = cur_fmt_val
+
+                table = self.query_one("#history-table", DataTable)
+                table.clear(columns=True)
+                table.add_columns("#", self._t("col_title"), self._t("col_format"), self._t("col_quality"), self._t("col_date"))
+                self._populate_history_table()
+                self._refresh_telemetry()
+            finally:
+                self._updating_selects = False
 
         def action_switch_view(self, view_id):
             self.current_view = view_id
@@ -3266,8 +3745,8 @@ def _create_monolith_tui_app(backend):
                 self._populate_history_table()
 
         def action_toggle_console(self):
-            drawer = self.query_one("#console-drawer", RichLog)
-            drawer.toggle_class("hidden")
+            self.query_one("#console-header").toggle_class("hidden")
+            self.query_one("#console-drawer", RichLog).toggle_class("hidden")
 
         def action_quit_app(self):
             self.cancel_event.set()
@@ -3286,7 +3765,7 @@ def _create_monolith_tui_app(backend):
             if parts:
                 self.query_one("#update-banner-text", Static).update("  |  ".join(parts))
                 self.query_one("#update-banner").remove_class("hidden")
-                self._log(" | ".join(parts))
+                self._log(" | ".join(parts), level="warn")
 
         def _run_startup_check_worker(self):
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -3300,43 +3779,53 @@ def _create_monolith_tui_app(backend):
                     mods = mod_fut.result()
                 except Exception:
                     mods = {}
-            self.call_from_thread(self._show_update_banner, rv, content, mods)
+            self._safe_ui(self._show_update_banner, rv, content, mods)
 
         def _start_fetch_info(self, url, target_mode):
+            if self.job_running:
+                return
             cleaned = clean_url(url)
             if not is_valid_youtube_url(cleaned):
-                self._log(f"✖ {self._t('invalid_url')}")
+                self._log(f"✖ {self._t('invalid_url')}", level="error")
                 self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
                 return
+            self.cancel_event.clear()
             self._set_job_state(True)
             self._update_progress_strip("tui_status_fetching", 0, "N/A", "N/A")
-            self._log(f"{self._t('fetching_info')} ({cleaned})")
+            self._log(f"{self._t('fetching_info')} ({cleaned})", level="info")
 
             def worker():
                 try:
                     info = self.backend.extract_video_metadata(cleaned)
-                    self.call_from_thread(self._on_info_fetched, target_mode, info, None)
+                    self._safe_ui(self._on_info_fetched, target_mode, cleaned, info, None)
                 except Exception as exc:
-                    self.call_from_thread(self._on_info_fetched, target_mode, None, exc)
+                    self._safe_ui(self._on_info_fetched, target_mode, cleaned, None, exc)
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _on_info_fetched(self, target_mode, info, err):
+        def _on_info_fetched(self, target_mode, cleaned_url, info, err):
             self._set_job_state(False)
+            if self.cancel_event.is_set():
+                self._update_progress_strip("tui_status_cancelled", 0, "N/A", "N/A")
+                return
             if err is not None:
-                if is_youtube_auth_error(err):
-                    self._log(f"✖ {self._t('youtube_auth_hint')}")
+                if is_safari_permission_error(err):
+                    self._log(f"✖ {self._t('safari_permission_hint')}", level="error")
+                elif is_youtube_auth_error(err):
+                    self._log(f"✖ {self._t('youtube_auth_hint')}", level="error")
                 else:
-                    self._log(f"✖ {err}")
+                    self._log(f"✖ {err}", level="error")
                 self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
                 return
             if not info:
-                self._log(f"⚠ {self._t('fetch_fallback_warn')}")
+                self._log(f"⚠ {self._t('fetch_fallback_warn')}", level="warn")
                 self._update_progress_strip("tui_status_idle", 0, "N/A", "N/A")
                 return
 
+            info_with_url = dict(info)
+            info_with_url["url"] = cleaned_url
             if target_mode == "video":
-                self.video_info_cache = info
+                self.video_info_cache = info_with_url
                 self.query_one("#video-info-title", Static).update(info["title"])
                 self.query_one("#video-m-channel", Static).update(info["uploader"])
                 self.query_one("#video-m-duration", Static).update(info["duration"])
@@ -3352,7 +3841,7 @@ def _create_monolith_tui_app(backend):
                 q_sel.set_options(options)
                 q_sel.value = "best"
             else:
-                self.audio_info_cache = info
+                self.audio_info_cache = info_with_url
                 self.query_one("#audio-info-title", Static).update(info["title"])
                 self.query_one("#audio-m-channel", Static).update(info["uploader"])
                 self.query_one("#audio-m-duration", Static).update(info["duration"])
@@ -3360,19 +3849,21 @@ def _create_monolith_tui_app(backend):
                 self.query_one("#audio-m-date", Static).update(info["upload_date"])
 
             self._update_progress_strip("tui_status_idle", 0, "N/A", "N/A")
-            self._log(f"✔ {info['title']}")
+            self._log(f"✔ {info['title']}", level="ok")
 
         def _start_single_download(self, raw_url, format_type, quality, audio_format, title_hint):
+            if self.job_running:
+                return
             cleaned = clean_url(raw_url)
             if not is_valid_youtube_url(cleaned):
-                self._log(f"✖ {self._t('invalid_url')}")
+                self._log(f"✖ {self._t('invalid_url')}", level="error")
                 self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
                 return
             self.cancel_event.clear()
             self.speed_samples = []
             self._set_job_state(True)
             self._update_progress_strip("tui_status_downloading", 0, "0 B/s", "N/A")
-            self._log(f"[↓] {cleaned} ({format_type}:{quality if format_type == 'video' else audio_format})")
+            self._log(f"[↓] {cleaned} ({format_type}:{quality if format_type == 'video' else audio_format})", level="info")
 
             ydl_opts = build_ydl_opts(
                 download_path=self.backend.download_path,
@@ -3394,7 +3885,7 @@ def _create_monolith_tui_app(backend):
                 if status == "downloading":
                     pct = compute_progress_percent(d) or 0.0
                     spd = d.get("speed")
-                    self.call_from_thread(
+                    self._safe_ui(
                         self._update_progress_strip,
                         "tui_status_downloading",
                         pct,
@@ -3403,7 +3894,13 @@ def _create_monolith_tui_app(backend):
                         spd,
                     )
                 elif status == "finished":
-                    self.call_from_thread(self._update_progress_strip, "tui_status_downloading", 100.0, "Finalizing", "00:00")
+                    self._safe_ui(
+                        self._update_progress_strip,
+                        "tui_status_downloading",
+                        100.0,
+                        self._t("status_postprocessing"),
+                        "00:00",
+                    )
 
             ydl_opts["progress_hooks"] = [progress_hook]
 
@@ -3411,11 +3908,11 @@ def _create_monolith_tui_app(backend):
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         ydl.download([cleaned])
-                    self.call_from_thread(
+                    self._safe_ui(
                         self._on_download_done, True, None, raw_url, format_type, quality, title_hint
                     )
                 except Exception as exc:
-                    self.call_from_thread(
+                    self._safe_ui(
                         self._on_download_done, False, exc, raw_url, format_type, quality, title_hint
                     )
 
@@ -3424,43 +3921,55 @@ def _create_monolith_tui_app(backend):
         def _on_download_done(self, ok, err, raw_url, format_type, quality, title_hint):
             self._set_job_state(False)
             if ok:
-                self._update_progress_strip("tui_status_complete", 100.0, "Done", "00:00")
+                self._update_progress_strip("tui_status_complete", 100.0, self._t("tui_status_complete"), "00:00")
                 self.backend.save_to_history(raw_url, format_type, quality, title_hint or raw_url)
                 self._populate_history_table()
-                self._log(f"✔ {self._t('download_complete')}")
+                self._log(f"✔ {self._t('download_complete')}", level="ok")
             elif self.cancel_event.is_set():
                 self._update_progress_strip("tui_status_cancelled", 0.0, "N/A", "N/A")
-                self._log(f"⚠ {self._t('download_interrupted')}")
+                self._log(f"⚠ {self._t('download_interrupted')}", level="warn")
             else:
                 self._update_progress_strip("tui_status_error", 0.0, "N/A", "N/A")
-                self._log(f"✖ {err}")
-                if err and is_youtube_auth_error(err):
-                    self._log(f"ℹ {self._t('youtube_auth_hint')}")
+                self._log(f"✖ {err}", level="error")
+                if err and is_safari_permission_error(err):
+                    self._log(f"ℹ {self._t('safari_permission_hint')}", level="warn")
+                elif err and is_youtube_auth_error(err):
+                    self._log(f"ℹ {self._t('youtube_auth_hint')}", level="warn")
 
         def _start_playlist_inspect(self, raw_url):
+            if self.job_running:
+                return
             cleaned = clean_url(raw_url, preserve_playlist=True)
             if not is_valid_youtube_url(cleaned):
-                self._log(f"✖ {self._t('invalid_url')}")
+                self._log(f"✖ {self._t('invalid_url')}", level="error")
+                self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
                 return
+            self.cancel_event.clear()
             self._set_job_state(True)
             self._update_progress_strip("tui_status_fetching", 0, "N/A", "N/A")
+            self._log(f"{self._t('fetching_info')} ({cleaned})", level="info")
 
             def worker():
                 try:
                     meta = self.backend.extract_playlist_metadata(cleaned)
-                    self.call_from_thread(self._on_playlist_inspected, meta, None)
+                    self._safe_ui(self._on_playlist_inspected, meta, None)
                 except Exception as exc:
-                    self.call_from_thread(self._on_playlist_inspected, None, exc)
+                    self._safe_ui(self._on_playlist_inspected, None, exc)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_playlist_inspected(self, meta, err):
             self._set_job_state(False)
+            if self.cancel_event.is_set():
+                self._update_progress_strip("tui_status_cancelled", 0, "N/A", "N/A")
+                return
             if err is not None:
                 self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
-                self._log(f"✖ {err}")
-                if is_youtube_auth_error(err):
-                    self._log(f"ℹ {self._t('youtube_auth_hint')}")
+                self._log(f"✖ {err}", level="error")
+                if is_safari_permission_error(err):
+                    self._log(f"ℹ {self._t('safari_permission_hint')}", level="warn")
+                elif is_youtube_auth_error(err):
+                    self._log(f"ℹ {self._t('youtube_auth_hint')}", level="warn")
                 return
             if not meta or meta["count"] == 0:
                 self._update_progress_strip("tui_status_idle", 0, "N/A", "N/A")
@@ -3471,17 +3980,21 @@ def _create_monolith_tui_app(backend):
                 f"{meta['title']}  •  {self._t('playlist_count').format(meta['count'])}"
             )
             self._update_progress_strip("tui_status_idle", 0, "N/A", "N/A")
-            self._log(f"✔ {meta['title']} ({meta['count']})")
+            self._log(f"✔ {meta['title']} ({meta['count']})", level="ok")
 
-        def _start_playlist_download(self, raw_url):
+        def _start_playlist_download(self, raw_url, format_type="video"):
+            if self.job_running:
+                return
             cleaned = clean_url(raw_url, preserve_playlist=True)
             if not is_valid_youtube_url(cleaned):
-                self._log(f"✖ {self._t('invalid_url')}")
+                self._log(f"✖ {self._t('invalid_url')}", level="error")
+                self._update_progress_strip("tui_status_error", 0, "N/A", "N/A")
                 return
             self.cancel_event.clear()
             self.speed_samples = []
             self._set_job_state(True)
             self._update_progress_strip("tui_status_downloading", 0, "N/A", "N/A")
+            self._log(f"[≡] {cleaned} ({format_type})", level="info")
 
             def worker():
                 try:
@@ -3493,24 +4006,31 @@ def _create_monolith_tui_app(backend):
 
                     total = meta["count"]
                     completed_ids = set()
+                    anon_counter = [0]
                     lock = threading.Lock()
                     ydl_opts = build_ydl_opts(
                         download_path=self.backend.download_path,
-                        format_type="video",
+                        format_type=format_type,
                         quality="best",
+                        audio_format="mp3",
+                        embed_metadata=self.backend.embed_metadata,
                         ffmpeg_available=self.backend.ffmpeg_available,
+                        mutagen_available=MUTAGEN_AVAILABLE,
                         is_playlist=True,
                         cookie_browser=self.backend.cookie_browser,
                         cookie_file=self.backend.cookie_file,
                     )
 
                     def _mark(info_dict):
-                        vid_id = (info_dict or {}).get("id") or f"anon_{len(completed_ids)}"
+                        vid_id = (info_dict or {}).get("id")
                         with lock:
+                            if not vid_id:
+                                anon_counter[0] += 1
+                                vid_id = f"anon_{anon_counter[0]}"
                             completed_ids.add(vid_id)
                             done = min(len(completed_ids), total)
                         pct = 100.0 * done / total
-                        self.call_from_thread(
+                        self._safe_ui(
                             self._update_progress_strip,
                             "tui_status_downloading",
                             pct,
@@ -3521,7 +4041,22 @@ def _create_monolith_tui_app(backend):
                     def p_hook(d):
                         if self.cancel_event.is_set():
                             raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
-                        if d.get("status") == "finished" and not self.backend.ffmpeg_available:
+                        status = d.get("status")
+                        if status == "downloading":
+                            with lock:
+                                done = min(len(completed_ids), total)
+                            item_pct = compute_progress_percent(d) or 0.0
+                            overall_pct = min(100.0, ((done + item_pct / 100.0) / total) * 100.0)
+                            spd = d.get("speed")
+                            self._safe_ui(
+                                self._update_progress_strip,
+                                "tui_status_downloading",
+                                overall_pct,
+                                f"{done + 1}/{total} • {format_speed(spd)}",
+                                format_eta(d.get("eta")),
+                                spd,
+                            )
+                        elif status == "finished" and not self.backend.ffmpeg_available:
                             _mark(d.get("info_dict"))
 
                     def pp_hook(d):
@@ -3535,33 +4070,37 @@ def _create_monolith_tui_app(backend):
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         ydl.download([meta["url"]])
 
-                    self.call_from_thread(
-                        self._on_download_done, True, None, meta["url"], "video", f"playlist ({total})", meta["title"]
+                    self._safe_ui(
+                        self._on_download_done, True, None, meta["url"], format_type, f"playlist ({total})", meta["title"]
                     )
                 except Exception as exc:
-                    self.call_from_thread(self._on_download_done, False, exc, cleaned, "video", "playlist", cleaned)
+                    self._safe_ui(self._on_download_done, False, exc, cleaned, format_type, "playlist", cleaned)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def _start_bulk_download(self, raw_path, format_type):
+            if self.job_running:
+                return
             filepath = normalize_user_path(raw_path)
             if not filepath or not os.path.isfile(filepath):
-                self._log(f"✖ {self._t('file_not_found')}")
+                self._log(f"✖ {self._t('file_not_found')}", level="error")
                 self.query_one("#bulk-status-box", Static).update(self._t("file_not_found"))
                 return
             try:
                 with open(filepath, "r", encoding="utf-8") as handle:
                     urls = [line.strip() for line in handle if line.strip() and not line.lstrip().startswith("#")]
             except OSError as exc:
-                self._log(f"✖ {exc}")
+                self._log(f"✖ {exc}", level="error")
                 return
             if not urls:
                 self.query_one("#bulk-status-box", Static).update(self._t("bulk_no_urls"))
                 return
 
             self.cancel_event.clear()
+            self.speed_samples = []
             self._set_job_state(True)
-            self._update_progress_strip("tui_status_downloading", 0, "0/" + str(len(urls)), "N/A")
+            self._update_progress_strip("tui_status_downloading", 0, f"0/{len(urls)}", "N/A")
+            self._log(self._t("bulk_found_urls").format(len(urls)), level="info")
 
             def worker():
                 ok_cnt, fail_cnt, skip_cnt = 0, 0, 0
@@ -3585,71 +4124,122 @@ def _create_monolith_tui_app(backend):
                         cookie_browser=self.backend.cookie_browser,
                         cookie_file=self.backend.cookie_file,
                     )
+
+                    def bulk_hook(d, item_idx=idx):
+                        if self.cancel_event.is_set():
+                            raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+                        if d.get("status") == "downloading":
+                            item_pct = compute_progress_percent(d) or 0.0
+                            overall_pct = min(100.0, (((item_idx - 1) + item_pct / 100.0) / total) * 100.0)
+                            spd = d.get("speed")
+                            self._safe_ui(
+                                self._update_progress_strip,
+                                "tui_status_downloading",
+                                overall_pct,
+                                f"{item_idx}/{total} • {format_speed(spd)}",
+                                format_eta(d.get("eta")),
+                                spd,
+                            )
+
+                    opts["progress_hooks"] = [bulk_hook]
                     try:
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             ydl.download([cleaned])
                         ok_cnt += 1
                         self.backend.save_to_history(raw_u, format_type, "best", raw_u)
                     except Exception:
+                        if self.cancel_event.is_set():
+                            break
                         fail_cnt += 1
                     pct = 100.0 * idx / total
-                    self.call_from_thread(
+                    self._safe_ui(
                         self._update_progress_strip, "tui_status_downloading", pct, f"{idx}/{total}", "N/A"
                     )
 
                 summary = self._t("bulk_summary").format(ok_cnt, fail_cnt, skip_cnt)
-                self.call_from_thread(self._on_bulk_done, summary)
+                self._safe_ui(self._on_bulk_done, summary, self.cancel_event.is_set())
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def _on_bulk_done(self, summary):
+        def _on_bulk_done(self, summary, cancelled=False):
             self._set_job_state(False)
-            self._update_progress_strip("tui_status_complete", 100.0, "Done", "00:00")
+            if cancelled:
+                self._update_progress_strip("tui_status_cancelled", 0.0, "N/A", "N/A")
+                self._log(f"⚠ {self._t('download_interrupted')}", level="warn")
+            else:
+                self._update_progress_strip("tui_status_complete", 100.0, self._t("tui_status_complete"), "00:00")
+                self._log(f"✔ {summary}", level="ok")
             self.query_one("#bulk-status-box", Static).update(summary)
             self._populate_history_table()
-            self._log(f"✔ {summary}")
 
         def _run_manual_lib_check(self):
-            self._log(self._t("checking_updates"))
+            if self._update_check_running:
+                return
+            self._update_check_running = True
+            self._log(self._t("checking_updates"), level="info")
 
             def worker():
                 try:
                     mods = fetch_module_updates(timeout=10, ignore_errors=False)
-                    self.call_from_thread(self._on_manual_lib_checked, mods, None)
+                    self._safe_ui(self._on_manual_lib_checked, mods, None)
                 except Exception as exc:
-                    self.call_from_thread(self._on_manual_lib_checked, None, exc)
+                    self._safe_ui(self._on_manual_lib_checked, None, exc)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_manual_lib_checked(self, mods, err):
+            self._update_check_running = False
             if err is not None:
-                self._log(f"✖ {self._t('updating_libs_check_error')}: {err}")
+                self._log(f"✖ {self._t('updating_libs_check_error')}: {err}", level="error")
                 return
             if not mods:
-                self._log(f"✔ {self._t('up_to_date')}")
+                self._log(f"✔ {self._t('up_to_date')}", level="ok")
                 return
             self._show_update_banner(None, None, mods)
 
         def _run_manual_app_check(self):
-            self._log(self._t("checking_updates"))
+            if self._update_check_running:
+                return
+            self._update_check_running = True
+            self._log(self._t("checking_updates"), level="info")
 
             def worker():
                 try:
                     rv, content = fetch_app_update(timeout=10)
-                    self.call_from_thread(self._on_manual_app_checked, rv, content, None)
+                    self._safe_ui(self._on_manual_app_checked, rv, content, None)
                 except Exception as exc:
-                    self.call_from_thread(self._on_manual_app_checked, None, None, exc)
+                    self._safe_ui(self._on_manual_app_checked, None, None, exc)
 
             threading.Thread(target=worker, daemon=True).start()
 
         def _on_manual_app_checked(self, rv, content, err):
+            self._update_check_running = False
             if err is not None:
-                self._log(f"✖ {self._t('github_error')}: {err}")
+                self._log(f"✖ {self._t('github_error')}: {err}", level="error")
                 return
             if rv and content and parse_version(rv) > parse_version(VERSION):
                 self._show_update_banner(rv, content, {})
             else:
-                self._log(f"✔ {self._t('app_up_to_date')}")
+                self._log(f"✔ {self._t('app_up_to_date')}", level="ok")
+
+        def _load_selected_history_url(self):
+            table = self.query_one("#history-table", DataTable)
+            row_idx = table.cursor_row
+            if row_idx is None or row_idx < 0 or row_idx >= len(self._history_rows):
+                self._log(f"⚠ {self._t('tui_history_empty_sel')}", level="warn")
+                return
+            item = self._history_rows[row_idx]
+            url = item.get("url") or ""
+            if not url:
+                self._log(f"⚠ {self._t('tui_history_empty_sel')}", level="warn")
+                return
+            if item.get("format") == "audio":
+                self.query_one("#audio-url-input", Input).value = url
+                self.action_switch_view("view-audio")
+            else:
+                self.query_one("#video-url-input", Input).value = url
+                self.action_switch_view("view-video")
+            self._log(f"✔ {self._t('tui_history_loaded')} ({url})", level="ok")
 
         def on_button_pressed(self, event):
             bid = event.button.id
@@ -3660,6 +4250,8 @@ def _create_monolith_tui_app(backend):
 
             if bid == "btn-toggle-console":
                 self.action_toggle_console()
+            elif bid == "btn-clear-log":
+                self.query_one("#console-drawer", RichLog).clear()
             elif bid == "btn-apply-app-upd" and self.pending_app_update:
                 self.exit(("apply_app_update", self.pending_app_update[1]))
             elif bid == "btn-apply-lib-upd" and self.pending_module_updates:
@@ -3667,34 +4259,47 @@ def _create_monolith_tui_app(backend):
             elif bid == "btn-video-fetch":
                 self._start_fetch_info(self.query_one("#video-url-input", Input).value, "video")
             elif bid == "btn-video-download":
-                url = self.query_one("#video-url-input", Input).value
+                raw_url = self.query_one("#video-url-input", Input).value
+                cleaned = clean_url(raw_url)
                 quality = str(self.query_one("#video-quality-select", Select).value)
-                title = self.video_info_cache["title"] if self.video_info_cache else url
-                self._start_single_download(url, "video", quality, "mp3", title)
+                title = (
+                    self.video_info_cache["title"]
+                    if self.video_info_cache and self.video_info_cache.get("url") == cleaned
+                    else raw_url
+                )
+                self._start_single_download(raw_url, "video", quality, "mp3", title)
             elif bid == "btn-audio-fetch":
                 self._start_fetch_info(self.query_one("#audio-url-input", Input).value, "audio")
             elif bid == "btn-audio-download":
-                url = self.query_one("#audio-url-input", Input).value
+                raw_url = self.query_one("#audio-url-input", Input).value
+                cleaned = clean_url(raw_url)
                 fmt = str(self.query_one("#audio-format-select", Select).value)
-                title = self.audio_info_cache["title"] if self.audio_info_cache else url
-                self._start_single_download(url, "audio", "best", fmt, title)
+                title = (
+                    self.audio_info_cache["title"]
+                    if self.audio_info_cache and self.audio_info_cache.get("url") == cleaned
+                    else raw_url
+                )
+                self._start_single_download(raw_url, "audio", "best", fmt, title)
             elif bid == "btn-pl-inspect":
                 self._start_playlist_inspect(self.query_one("#pl-url-input", Input).value)
             elif bid == "btn-pl-download":
-                self._start_playlist_download(self.query_one("#pl-url-input", Input).value)
+                fmt = str(self.query_one("#pl-format-select", Select).value)
+                self._start_playlist_download(self.query_one("#pl-url-input", Input).value, format_type=fmt)
             elif bid == "btn-bulk-start":
                 raw_path = self.query_one("#bulk-path-input", Input).value
                 fmt = str(self.query_one("#bulk-format-select", Select).value)
                 self._start_bulk_download(raw_path, fmt)
             elif bid in ("btn-video-cancel", "btn-audio-cancel", "btn-pl-cancel", "btn-bulk-cancel"):
                 self.cancel_event.set()
-                self._log(f"⚠ {self._t('download_interrupted')}")
+                self._log(f"⚠ {self._t('download_interrupted')}", level="warn")
+            elif bid == "btn-hist-load":
+                self._load_selected_history_url()
             elif bid == "btn-hist-refresh":
                 self._populate_history_table()
             elif bid == "btn-hist-clear":
                 self.backend.clear_history()
                 self._populate_history_table()
-                self._log(f"✔ {self._t('history_cleared')}")
+                self._log(f"✔ {self._t('history_cleared')}", level="ok")
             elif bid == "btn-set-save-path":
                 new_path = normalize_user_path(self.query_one("#settings-path-input", Input).value)
                 if new_path:
@@ -3703,9 +4308,9 @@ def _create_monolith_tui_app(backend):
                         self.backend.download_path = new_path
                         self.backend.save_config()
                         self._refresh_telemetry()
-                        self._log(f"✔ {self._t('settings_saved')} ({new_path})")
+                        self._log(f"✔ {self._t('settings_saved')} ({new_path})", level="ok")
                     except OSError as exc:
-                        self._log(f"✖ {self._t('error_creating_dir')}: {exc}")
+                        self._log(f"✖ {self._t('error_creating_dir')}: {exc}", level="error")
             elif bid == "btn-set-save-cookies":
                 src = str(self.query_one("#settings-cookie-select", Select).value)
                 if src == "none":
@@ -3714,7 +4319,7 @@ def _create_monolith_tui_app(backend):
                 elif src == "file":
                     cpath = normalize_user_path(self.query_one("#settings-cookie-file", Input).value)
                     if not cpath or not os.path.isfile(cpath):
-                        self._log(f"✖ {self._t('file_not_found')}")
+                        self._log(f"✖ {self._t('file_not_found')}", level="error")
                         return
                     self.backend.cookie_file = cpath
                     self.backend.cookie_browser = None
@@ -3723,13 +4328,15 @@ def _create_monolith_tui_app(backend):
                     self.backend.cookie_file = None
                 self.backend.save_config()
                 self._refresh_telemetry()
-                self._log(f"✔ {self._t('tui_cookie_saved_short')}")
+                self._log(f"✔ {self._t('tui_cookie_saved_short')}", level="ok")
             elif bid == "btn-check-libs":
                 self._run_manual_lib_check()
             elif bid == "btn-check-app":
                 self._run_manual_app_check()
             elif bid == "btn-install-sys":
                 self.exit(("install_system", None))
+            elif bid == "btn-uninstall-sys":
+                self.exit(("uninstall_system", None))
 
         def on_input_submitted(self, event):
             if self.job_running:
@@ -3746,6 +4353,8 @@ def _create_monolith_tui_app(backend):
                 self._start_bulk_download(event.value, fmt)
 
         def on_select_changed(self, event):
+            if self._updating_selects:
+                return
             sid = event.select.id
             if sid == "settings-lang-select":
                 new_lang = str(event.value)
@@ -3753,20 +4362,30 @@ def _create_monolith_tui_app(backend):
                     self.backend.language = new_lang
                     self.backend.save_config()
                     self._apply_language_labels()
-                    self._log(f"✔ {self._t('lang_name')}")
+                    self._log(f"✔ {self._t('lang_name')}", level="ok")
             elif sid == "settings-ui-mode-select":
                 new_mode = str(event.value)
                 if new_mode in VALID_UI_MODES and new_mode != self.backend.ui_mode:
                     self.backend.ui_mode = new_mode
                     self.backend.save_config()
-                    if new_mode == "classic":
-                        self.exit(("switch_ui", "classic"))
+                    if new_mode != "monolith":
+                        self.exit(("switch_ui", new_mode))
+            elif sid == "settings-cookie-select":
+                c_input = self.query_one("#settings-cookie-file", Input)
+                if str(event.value) == "file":
+                    c_input.remove_class("hidden")
+                else:
+                    c_input.add_class("hidden")
+            elif sid == "audio-format-select":
+                self.query_one("#audio-tag-note", Static).update(self._audio_tag_hint(str(event.value)))
 
         def on_switch_changed(self, event):
             sid = event.switch.id
             if sid == "switch-embed-meta":
                 self.backend.embed_metadata = bool(event.value)
                 self.backend.save_config()
+                audio_fmt = str(self.query_one("#audio-format-select", Select).value)
+                self.query_one("#audio-tag-note", Static).update(self._audio_tag_hint(audio_fmt))
             elif sid == "switch-auto-upd":
                 self.backend.auto_check_updates = bool(event.value)
                 self.backend.save_config()
@@ -3778,6 +4397,2348 @@ def launch_monolith_tui(backend):
     """Launch the full-screen Monolith v2 Textual TUI and return any exit action."""
     tui_app = _create_monolith_tui_app(backend)
     return tui_app.run()
+
+
+_MONOLITH_FALLBACK_CSS = f"""
+:root {{
+  color-scheme: dark;
+  --mono-canvas: {MONOLITH_COLORS['canvas']};
+  --mono-surface: {MONOLITH_COLORS['surface']};
+  --mono-elevated: {MONOLITH_COLORS['elevated']};
+  --mono-border: {MONOLITH_COLORS['border']};
+  --mono-border-hover: #373D4D;
+  --mono-accent: {MONOLITH_COLORS['accent']};
+  --mono-active: {MONOLITH_COLORS['active']};
+  --mono-hardware: {MONOLITH_COLORS['hardware']};
+  --mono-danger: {MONOLITH_COLORS['danger']};
+  --mono-text: {MONOLITH_COLORS['textPrimary']};
+  --mono-text-secondary: {MONOLITH_COLORS['textSecondary']};
+  --mono-muted: {MONOLITH_COLORS['textMuted']};
+  --mono-scale: 1.0;
+  --mono-radius-base: 4px;
+  --mono-border-w: 1px;
+  --mono-telemetry-h-base: 30px;
+  --mono-sidebar-w-base: 230px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}}
+:root, [data-mono-scale], monolith-shell {{
+  --mono-radius: calc(var(--mono-radius-base, 4px) * var(--mono-scale, 1));
+  --mono-telemetry-h: calc(var(--mono-telemetry-h-base, 30px) * var(--mono-scale, 1));
+  --mono-sidebar-w: calc(var(--mono-sidebar-w-base, 230px) * var(--mono-scale, 1));
+}}
+* {{ box-sizing: border-box; }}
+html, body {{ margin: 0; padding: 0; background: var(--mono-canvas); color: var(--mono-text); font-family: var(--font-sans); height: 100%; }}
+.expert-only, .expert-only-flex {{ display: none; }}
+body.expert-mode .expert-only {{ display: block; }}
+body.expert-mode .expert-only-flex {{ display: flex; }}
+.mono-font {{ font-family: var(--font-mono); font-variant-numeric: tabular-nums; }}
+.mono-stack {{ display: flex; flex-direction: column; gap: calc(12px * var(--mono-scale, 1)); }}
+.mono-row {{ display: flex; align-items: center; gap: calc(8px * var(--mono-scale, 1)); flex-wrap: wrap; }}
+.mono-divider {{ height: 1px; border: 0; background: var(--mono-border); margin: calc(8px * var(--mono-scale, 1)) 0; }}
+.mono-section-title {{ font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mono-muted); }}
+.mono-card {{ background: var(--mono-surface); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); padding: calc(14px * var(--mono-scale, 1)); }}
+.mono-form {{ display: flex; flex-direction: column; gap: calc(12px * var(--mono-scale, 1)); }}
+.mono-form-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: calc(12px * var(--mono-scale, 1)); }}
+.mono-field {{ display: flex; flex-direction: column; gap: calc(5px * var(--mono-scale, 1)); }}
+.mono-label {{ font-family: var(--font-mono); font-size: calc(10px * var(--mono-scale, 1)); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--mono-muted); }}
+.mono-label--required::after {{ content: ' *'; color: var(--mono-danger); }}
+.mono-hint {{ font-size: calc(11px * var(--mono-scale, 1)); color: var(--mono-muted); }}
+.mono-error {{ font-family: var(--font-mono); font-size: calc(10px * var(--mono-scale, 1)); color: var(--mono-danger); min-height: calc(14px * var(--mono-scale, 1)); }}
+.mono-input, .mono-select, .mono-textarea {{
+  background: var(--mono-canvas); color: var(--mono-text); border: 1px solid var(--mono-border);
+  border-radius: var(--mono-radius); padding: calc(6px * var(--mono-scale, 1)) calc(9px * var(--mono-scale, 1)); font-family: var(--font-mono); font-size: calc(12px * var(--mono-scale, 1));
+}}
+.mono-input, .mono-select {{ min-height: calc(28px * var(--mono-scale, 1)); }}
+.mono-textarea {{ min-height: calc(76px * var(--mono-scale, 1)); resize: vertical; }}
+.mono-input:focus, .mono-select:focus, .mono-textarea:focus {{ outline: none; border-color: var(--mono-accent); }}
+.mono-input.is-invalid, .mono-select.is-invalid, .mono-textarea.is-invalid {{ border-color: var(--mono-danger); box-shadow: 0 0 0 2px rgba(242, 95, 92, 0.2); }}
+.mono-input-group {{ display: flex; align-items: stretch; width: 100%; }}
+.mono-input-group .mono-input, .mono-input-group > .mono-btn {{ border-radius: 0; }}
+.mono-input-group .mono-input {{ flex: 1; min-width: 0; }}
+.mono-input-group > .mono-btn:not(:first-child) {{ margin-left: -1px; }}
+.mono-input-group > :first-child {{ border-top-left-radius: var(--mono-radius); border-bottom-left-radius: var(--mono-radius); }}
+.mono-input-group > :last-child {{ border-top-right-radius: var(--mono-radius); border-bottom-right-radius: var(--mono-radius); }}
+.mono-input-addon {{
+  display: inline-flex; align-items: center; padding: 0 calc(9px * var(--mono-scale, 1)); font-family: var(--font-mono);
+  font-size: calc(11px * var(--mono-scale, 1)); color: var(--mono-muted); background: var(--mono-elevated); border: 1px solid var(--mono-border);
+}}
+.mono-input-addon:first-child {{ border-right: 0; }}
+.mono-input-addon:last-child {{ border-left: 0; }}
+.mono-btn {{
+  display: inline-flex; align-items: center; justify-content: center; gap: calc(6px * var(--mono-scale, 1)); min-height: calc(28px * var(--mono-scale, 1));
+  font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); font-weight: 600; padding: calc(5px * var(--mono-scale, 1)) calc(12px * var(--mono-scale, 1));
+  border-radius: var(--mono-radius); border: 1px solid var(--mono-border); background: var(--mono-surface); color: var(--mono-text); cursor: pointer;
+}}
+.mono-btn:hover {{ background: var(--mono-elevated); border-color: var(--mono-border-hover); }}
+.mono-btn:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+.mono-btn--sm {{ min-height: calc(22px * var(--mono-scale, 1)); padding: calc(2px * var(--mono-scale, 1)) calc(8px * var(--mono-scale, 1)); font-size: calc(10px * var(--mono-scale, 1)); }}
+.mono-btn-primary {{ background: var(--mono-accent); color: #000; border-color: var(--mono-accent); }}
+.mono-btn-danger {{ background: rgba(242, 95, 92, 0.14); color: var(--mono-danger); border-color: rgba(242, 95, 92, 0.38); }}
+.mono-btn-success {{ background: rgba(34, 197, 139, 0.14); color: var(--mono-active); border-color: rgba(34, 197, 139, 0.4); }}
+.mono-btn-group {{ display: inline-flex; align-items: center; }}
+.mono-btn-group .mono-btn {{ border-radius: 0; margin-left: -1px; }}
+.mono-btn-group .mono-btn:first-child {{ margin-left: 0; border-top-left-radius: var(--mono-radius); border-bottom-left-radius: var(--mono-radius); }}
+.mono-btn-group .mono-btn:last-child {{ border-top-right-radius: var(--mono-radius); border-bottom-right-radius: var(--mono-radius); }}
+.mono-btn.is-loading {{ pointer-events: none; opacity: 0.72; }}
+.mono-btn.is-loading::before {{ content: ''; width: 10px; height: 10px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: mono-spin 0.7s linear infinite; }}
+@keyframes mono-spin {{ to {{ transform: rotate(360deg); }} }}
+.mono-kbd {{ display: inline-block; padding: 1px 5px; font-family: var(--font-mono); font-size: calc(10px * var(--mono-scale, 1)); color: var(--mono-text-secondary); background: var(--mono-elevated); border: 1px solid var(--mono-border); border-radius: 3px; }}
+.mono-stepper {{
+  display: inline-flex; align-items: center; justify-content: space-between; min-height: calc(28px * var(--mono-scale, 1));
+  background: var(--mono-canvas); border: 1px solid var(--mono-border); border-radius: var(--mono-radius);
+  padding: calc(4px * var(--mono-scale, 1)) calc(8px * var(--mono-scale, 1)); font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); user-select: none;
+}}
+.mono-toggle {{
+  appearance: none; position: relative; width: calc(32px * var(--mono-scale, 1)); height: calc(18px * var(--mono-scale, 1)); margin: 0; border-radius: 999px;
+  border: 1px solid var(--mono-border); background: var(--mono-canvas); cursor: pointer;
+}}
+.mono-toggle::after {{ content: ''; position: absolute; top: 2px; left: 2px; width: calc(12px * var(--mono-scale, 1)); height: calc(12px * var(--mono-scale, 1)); border-radius: 50%; background: var(--mono-muted); }}
+.mono-toggle:checked {{ background: var(--mono-accent); border-color: var(--mono-accent); }}
+.mono-toggle:checked::after {{ transform: translateX(calc(14px * var(--mono-scale, 1))); background: #000; }}
+.mono-tabs {{ display: inline-flex; align-items: center; gap: 4px; padding: 3px; background: var(--mono-canvas); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); }}
+.mono-tab {{ font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); font-weight: 600; padding: 4px 10px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--mono-muted); cursor: pointer; }}
+.mono-tab.is-active {{ color: var(--mono-accent); background: var(--mono-elevated); border-color: var(--mono-border); }}
+.mono-badge {{
+  display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: calc(10px * var(--mono-scale, 1));
+  font-weight: 600; padding: 2px 6px; border-radius: 3px; background: var(--mono-elevated); color: var(--mono-hardware); border: 1px solid var(--mono-border);
+}}
+.mono-badge--active {{ background: rgba(34, 197, 139, 0.12); color: var(--mono-active); border-color: rgba(34, 197, 139, 0.35); }}
+.mono-badge--accent {{ background: rgba(245, 165, 36, 0.12); color: var(--mono-accent); border-color: rgba(245, 165, 36, 0.35); }}
+.mono-badge--danger {{ background: rgba(242, 95, 92, 0.12); color: var(--mono-danger); border-color: rgba(242, 95, 92, 0.35); }}
+.mono-status-dot {{ display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--mono-muted); }}
+.mono-status-dot--active {{ background: var(--mono-active); }}
+.mono-status-dot--accent {{ background: var(--mono-accent); }}
+.mono-status-dot--danger {{ background: var(--mono-danger); }}
+.mono-status-dot--hardware {{ background: var(--mono-hardware); }}
+.mono-table-wrap {{ width: 100%; overflow-x: auto; background: var(--mono-canvas); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); }}
+.mono-table {{ width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); }}
+.mono-table th {{ text-align: left; padding: 7px 10px; color: var(--mono-muted); font-size: calc(10px * var(--mono-scale, 1)); border-bottom: 1px solid var(--mono-border); }}
+.mono-table td {{ padding: 8px 10px; color: var(--mono-text-secondary); border-bottom: 1px solid var(--mono-border); }}
+.mono-pagination {{ display: flex; align-items: center; justify-content: space-between; font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); color: var(--mono-muted); }}
+.mono-empty {{ display: flex; align-items: center; justify-content: center; padding: 24px 16px; color: var(--mono-muted); font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); }}
+dialog.mono-dialog {{ background: var(--mono-surface); color: var(--mono-text); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); padding: 16px; max-width: 460px; width: calc(100% - 32px); }}
+dialog.mono-dialog::backdrop {{ background: rgba(5, 7, 10, 0.72); }}
+.mono-segmented-bar {{ display: flex; height: calc(9px * var(--mono-scale, 1)); width: 100%; background: var(--mono-elevated); border: 1px solid var(--mono-border); border-radius: 3px; overflow: hidden; }}
+.mono-segmented-bar__seg {{ height: 100%; }}
+.mono-console {{ background: var(--mono-surface); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); padding: 6px 8px 8px; }}
+.mono-console__header {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); color: var(--mono-muted); }}
+.mono-console__output {{ background: var(--mono-canvas); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); padding: 6px 10px; font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); min-height: 76px; max-height: 160px; overflow-y: auto; }}
+.mono-console__line {{ color: var(--mono-text-secondary); white-space: pre-wrap; word-break: break-word; line-height: 1.45; }}
+.mono-console__line--warn {{ color: var(--mono-accent); }}
+.mono-console__line--err {{ color: var(--mono-danger); }}
+.mono-toast-stack {{ position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; }}
+.mono-toast {{ font-family: var(--font-mono); font-size: calc(11px * var(--mono-scale, 1)); padding: 8px 12px; border-radius: var(--mono-radius); background: var(--mono-elevated); color: var(--mono-text); border: 1px solid var(--mono-border); }}
+.mono-toast--active {{ border-color: rgba(34, 197, 139, 0.5); color: var(--mono-active); }}
+.mono-toast--accent {{ border-color: rgba(245, 165, 36, 0.5); color: var(--mono-accent); }}
+.mono-toast--danger {{ border-color: rgba(242, 95, 92, 0.5); color: var(--mono-danger); }}
+""".strip()
+
+
+_MONOLITH_FALLBACK_JS = r"""
+class MonolithWeb {
+  static clampScale(scale) {
+    const n = Number(scale);
+    if (!Number.isFinite(n)) return 1.0;
+    return Math.round(Math.min(2.0, Math.max(0.75, n)) * 100) / 100;
+  }
+  static getScale(target = null) {
+    const el = target || (typeof document !== 'undefined' ? document.documentElement : null);
+    const raw = el && el.style ? el.style.getPropertyValue('--mono-scale') : '';
+    const n = parseFloat(String(raw || '').trim());
+    return Number.isFinite(n) ? MonolithWeb.clampScale(n) : 1.0;
+  }
+  static setScale(scale, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const el = opts.target || (typeof document !== 'undefined' ? document.documentElement : null);
+    const clamped = MonolithWeb.clampScale(scale);
+    if (el && el.style) el.style.setProperty('--mono-scale', String(clamped));
+    if (opts.persist && typeof localStorage !== 'undefined') {
+      try { localStorage.setItem(opts.storageKey || 'monolith-ui-scale', String(clamped)); } catch (_) {}
+    }
+    return clamped;
+  }
+  static restoreScale(options = {}) {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const saved = localStorage.getItem((options && options.storageKey) || 'monolith-ui-scale');
+        if (saved) return MonolithWeb.setScale(saved, options);
+      } catch (_) {}
+    }
+    return MonolithWeb.getScale();
+  }
+  static resetScale(options = {}) {
+    if (options && options.persist && typeof localStorage !== 'undefined') {
+      try { localStorage.removeItem(options.storageKey || 'monolith-ui-scale'); } catch (_) {}
+    }
+    return MonolithWeb.setScale(1.0);
+  }
+  static toggleExpert() {
+    document.body.classList.toggle('expert-mode');
+    return document.body.classList.contains('expert-mode');
+  }
+  static validateForm(formEl) {
+    const errors = {};
+    const data = {};
+    if (!formEl) return { valid: true, data, errors };
+    const fields = Array.from(formEl.querySelectorAll('input, select, textarea'));
+    for (const el of fields) {
+      if (el.disabled || el.type === 'button' || el.type === 'submit') continue;
+      const name = el.name || el.id;
+      if (name) data[name] = el.type === 'checkbox' ? !!el.checked : el.value;
+      let errMsg = '';
+      if (el.required && !String(el.value || '').trim()) errMsg = 'This field is required.';
+      else if (typeof el.checkValidity === 'function' && !el.checkValidity()) errMsg = el.validationMessage || 'Invalid value.';
+      el.classList.toggle('is-invalid', Boolean(errMsg));
+      const box = el.closest('.mono-field');
+      const errEl = box ? box.querySelector('.mono-error') : null;
+      if (errEl) errEl.textContent = errMsg;
+      if (errMsg && name) errors[name] = errMsg;
+    }
+    return { valid: Object.keys(errors).length === 0, data, errors };
+  }
+  static confirm(options = {}) {
+    const opts = options || {};
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !document.createElement('dialog').showModal) {
+      return Promise.resolve(window.confirm(opts.message || 'Proceed?'));
+    }
+    return new Promise((resolve) => {
+      const dlg = document.createElement('dialog');
+      dlg.className = 'mono-dialog';
+      const title = document.createElement('div');
+      title.className = 'mono-section-title';
+      title.textContent = opts.title || 'Confirm';
+      const msg = document.createElement('p');
+      msg.style.fontSize = '12px';
+      msg.textContent = opts.message || 'Proceed?';
+      const row = document.createElement('div');
+      row.className = 'mono-row';
+      row.style.justifyContent = 'flex-end';
+      const btnCancel = document.createElement('button');
+      btnCancel.type = 'button';
+      btnCancel.className = 'mono-btn';
+      btnCancel.textContent = opts.cancelText || 'Cancel';
+      const btnOk = document.createElement('button');
+      btnOk.type = 'button';
+      btnOk.className = opts.danger ? 'mono-btn mono-btn-danger' : 'mono-btn mono-btn-primary';
+      btnOk.textContent = opts.confirmText || 'Confirm';
+      const finish = (v) => { try { dlg.close(); } catch (_) {} dlg.remove(); resolve(v); };
+      btnCancel.addEventListener('click', () => finish(false));
+      btnOk.addEventListener('click', () => finish(true));
+      row.append(btnCancel, btnOk);
+      dlg.append(title, msg, row);
+      document.body.appendChild(dlg);
+      dlg.showModal();
+    });
+  }
+  static renderSegmentedBar(container, segments, total = 100) {
+    if (!container) return;
+    const safeTotal = Number.isFinite(total) && total > 0 ? total : 100;
+    container.textContent = '';
+    const bar = document.createElement('div');
+    bar.className = 'mono-segmented-bar';
+    for (const seg of (Array.isArray(segments) ? segments : [])) {
+      const val = Array.isArray(seg) ? seg[0] : (seg && seg.value) || 0;
+      const color = (Array.isArray(seg) ? seg[1] : (seg && seg.color)) || '#22C58B';
+      if (val <= 0) continue;
+      const el = document.createElement('div');
+      el.className = 'mono-segmented-bar__seg';
+      el.style.width = `${Math.min(100, (val / safeTotal) * 100).toFixed(2)}%`;
+      el.style.backgroundColor = color;
+      bar.appendChild(el);
+    }
+    container.appendChild(bar);
+  }
+  static toast(message, options = {}) {
+    const level = String((options && options.level) || 'INFO').toUpperCase();
+    let stack = document.querySelector('.mono-toast-stack');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.className = 'mono-toast-stack';
+      document.body.appendChild(stack);
+    }
+    const el = document.createElement('div');
+    el.className = 'mono-toast';
+    if (level === 'ACTIVE' || level === 'OK') el.classList.add('mono-toast--active');
+    else if (level === 'WARN') el.classList.add('mono-toast--accent');
+    else if (level === 'ERR' || level === 'ERROR') el.classList.add('mono-toast--danger');
+    el.textContent = String(message);
+    stack.appendChild(el);
+    setTimeout(() => el.remove(), 3000);
+  }
+}
+MonolithWeb.SCALE_MIN = 0.75;
+MonolithWeb.SCALE_MAX = 2.0;
+MonolithWeb.SCALE_STORAGE_KEY = 'monolith-ui-scale';
+if (!customElements.get('monolith-shell')) {
+  customElements.define('monolith-shell', class extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      const root = this.attachShadow({ mode: 'open' });
+      const style = document.createElement('style');
+      style.textContent = `
+        :host { display:flex; flex-direction:column; height:100vh; overflow:hidden; background:var(--mono-canvas); color:var(--mono-text); }
+        * { box-sizing:border-box; }
+        .hdr { height:var(--mono-telemetry-h, 30px); background:var(--mono-surface); border-bottom:1px solid var(--mono-border); padding:0 14px; display:flex; align-items:center; justify-content:space-between; font-family:var(--font-mono); font-size:calc(11px * var(--mono-scale, 1)); }
+        .brand { color:var(--mono-accent); font-weight:600; }
+        .body { flex:1; display:flex; overflow:hidden; }
+        .side { width:var(--mono-sidebar-w, 230px); background:var(--mono-surface); border-right:1px solid var(--mono-border); padding:12px; overflow-y:auto; }
+        .main { flex:1; padding:18px; overflow-y:auto; }
+        @media (max-width:720px) { .body { flex-direction:column; } .side { width:auto; border-right:0; border-bottom:1px solid var(--mono-border); } }
+      `;
+      const hdr = document.createElement('header');
+      hdr.className = 'hdr';
+      const brand = document.createElement('span');
+      brand.className = 'brand';
+      brand.textContent = this.getAttribute('brand') || 'MONOLITH';
+      const right = document.createElement('slot');
+      right.name = 'telemetry-right';
+      hdr.append(brand, right);
+      const body = document.createElement('div');
+      body.className = 'body';
+      const side = document.createElement('aside');
+      side.className = 'side';
+      const sideSlot = document.createElement('slot');
+      sideSlot.name = 'sidebar';
+      side.appendChild(sideSlot);
+      const main = document.createElement('main');
+      main.className = 'main';
+      main.appendChild(document.createElement('slot'));
+      body.append(side, main);
+      root.append(style, hdr, body);
+    }
+  });
+}
+if (!customElements.get('monolith-stepper')) {
+  customElements.define('monolith-stepper', class extends HTMLElement {
+    connectedCallback() {
+      if (this._built) return;
+      this._built = true;
+      this.classList.add('mono-stepper');
+      this._label = document.createElement('span');
+      this._val = document.createElement('span');
+      this._val.style.color = 'var(--mono-accent)';
+      this.append(this._label, this._val);
+      this._sync();
+      this.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const step = parseFloat(this.getAttribute('step') || '1') || 1;
+        this.value = this.value + (e.deltaY < 0 ? step : -step);
+        this.dispatchEvent(new CustomEvent('monolith:change', { detail: { value: this.value }, bubbles: true }));
+      }, { passive: false });
+    }
+    _sync() {
+      if (this._label) this._label.textContent = (this.getAttribute('label') || 'VAL').toUpperCase() + ' ';
+      const dec = parseInt(this.getAttribute('decimals') || '0', 10) || 0;
+      if (this._val) this._val.textContent = Number(this.value).toFixed(dec);
+    }
+    get value() { return parseFloat(this.getAttribute('value') || this.getAttribute('min') || '0') || 0; }
+    set value(v) {
+      const lo = parseFloat(this.getAttribute('min') || '0');
+      const hi = parseFloat(this.getAttribute('max') || '100');
+      const dec = parseInt(this.getAttribute('decimals') || '0', 10) || 0;
+      const clamped = Math.min(hi, Math.max(lo, Number(v) || 0));
+      this.setAttribute('value', clamped.toFixed(dec));
+      this._sync();
+    }
+  });
+}
+if (!customElements.get('monolith-bar')) {
+  customElements.define('monolith-bar', class extends HTMLElement {
+    constructor() { super(); this._total = 100; this._segments = []; }
+    set total(v) { this._total = Number(v) || 100; MonolithWeb.renderSegmentedBar(this, this._segments, this._total); }
+    set segments(s) { this._segments = Array.isArray(s) ? s : []; MonolithWeb.renderSegmentedBar(this, this._segments, this._total); }
+    connectedCallback() { MonolithWeb.renderSegmentedBar(this, this._segments, this._total); }
+  });
+}
+if (!customElements.get('monolith-sparkline')) {
+  customElements.define('monolith-sparkline', class extends HTMLElement {
+    constructor() { super(); this._values = []; }
+    set values(v) { this._values = Array.isArray(v) ? v : []; }
+    connectedCallback() { this.textContent = ''; }
+  });
+}
+if (!customElements.get('monolith-table')) {
+  customElements.define('monolith-table', class extends HTMLElement {
+    constructor() { super(); this._columns = []; this._rows = []; }
+    connectedCallback() {
+      if (!this._table) {
+        const wrap = document.createElement('div');
+        wrap.className = 'mono-table-wrap';
+        this._table = document.createElement('table');
+        this._table.className = 'mono-table';
+        this._thead = document.createElement('thead');
+        this._tbody = document.createElement('tbody');
+        this._table.append(this._thead, this._tbody);
+        wrap.appendChild(this._table);
+        this.appendChild(wrap);
+      }
+      this._render();
+    }
+    set columns(c) { this._columns = Array.isArray(c) ? c : []; this._render(); }
+    set rows(r) { this._rows = Array.isArray(r) ? r : []; this._render(); }
+    _render() {
+      if (!this._thead) return;
+      this._thead.textContent = '';
+      this._tbody.textContent = '';
+      const htr = document.createElement('tr');
+      for (const col of this._columns) {
+        const th = document.createElement('th');
+        th.textContent = col.label || col.key || col;
+        htr.appendChild(th);
+      }
+      this._thead.appendChild(htr);
+      for (const row of this._rows) {
+        const tr = document.createElement('tr');
+        for (const col of this._columns) {
+          const td = document.createElement('td');
+          const key = col.key || col;
+          td.textContent = row[key] == null ? '' : String(row[key]);
+          tr.appendChild(td);
+        }
+        tr.addEventListener('click', () => this.dispatchEvent(new CustomEvent('monolith:row-click', { detail: { row }, bubbles: true })));
+        this._tbody.appendChild(tr);
+      }
+    }
+  });
+}
+if (!customElements.get('monolith-tabs')) {
+  customElements.define('monolith-tabs', class extends HTMLElement {
+    connectedCallback() {
+      if (this._bar) return;
+      this._bar = document.createElement('div');
+      this._bar.className = 'mono-tabs';
+      this.insertBefore(this._bar, this.firstChild);
+      this._panels = Array.from(this.children).filter((c) => c.hasAttribute && c.hasAttribute('data-tab-panel'));
+      this._active = this.getAttribute('active') || (this._panels[0] && this._panels[0].getAttribute('data-tab-panel')) || '';
+      this._render();
+    }
+    setTabs(tabs) {
+      this._customLabels = Object.fromEntries((tabs || []).map((t) => [t.id, t.label]));
+      this._render();
+    }
+    _render() {
+      if (!this._bar) return;
+      this._bar.textContent = '';
+      for (const p of (this._panels || [])) {
+        const id = p.getAttribute('data-tab-panel');
+        p.style.display = id === this._active ? 'block' : 'none';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = id === this._active ? 'mono-tab is-active' : 'mono-tab';
+        btn.textContent = (this._customLabels && this._customLabels[id]) || p.getAttribute('data-tab-label') || id;
+        btn.addEventListener('click', () => { this._active = id; this._render(); });
+        this._bar.appendChild(btn);
+      }
+    }
+    get active() { return this._active; }
+    set active(id) { this._active = id; this._render(); }
+  });
+}
+if (!customElements.get('monolith-console')) {
+  customElements.define('monolith-console', class extends HTMLElement {
+    connectedCallback() {
+      if (this._out) return;
+      const box = document.createElement('div');
+      box.className = 'mono-console';
+      const hdr = document.createElement('div');
+      hdr.className = 'mono-console__header';
+      hdr.textContent = this.getAttribute('title') || 'CONSOLE';
+      this._out = document.createElement('div');
+      this._out.className = 'mono-console__output';
+      box.append(hdr, this._out);
+      this.appendChild(box);
+    }
+    log(line, level = 'INFO') {
+      if (!this._out) this.connectedCallback();
+      const row = document.createElement('div');
+      row.className = 'mono-console__line';
+      if (level === 'WARN') row.classList.add('mono-console__line--warn');
+      else if (level === 'ERR') row.classList.add('mono-console__line--err');
+      row.textContent = `[${level}] ${line}`;
+      this._out.appendChild(row);
+      this._out.scrollTop = this._out.scrollHeight;
+    }
+    clear() { if (this._out) this._out.textContent = ''; }
+  });
+}
+window.MonolithWeb = MonolithWeb;
+""".strip()
+
+
+class _MonolithWebController:
+    """Thread-safe controller backing the stdlib Monolith Web UI HTTP server."""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.api_token = secrets.token_urlsafe(24)
+        self.static_dir = find_monolith_web_static_dir()
+        self.fonts_available = bool(self.static_dir and (self.static_dir / "fonts").is_dir())
+        self.lock = threading.Lock()
+        self.cancel_event = threading.Event()
+        self.job_running = False
+        self.status_key = "tui_status_idle"
+        self.progress_pct = 0.0
+        self.speed_str = "N/A"
+        self.eta_str = "N/A"
+        self.speed_samples = []
+        self.mem_samples = []
+        self.logs = []
+        self._next_log_id = 1
+        self.pending_app_update = None
+        self.pending_module_updates = {}
+        self.exit_action = None
+        self.server = None
+        self.add_log(f"MONOLITH // YT-DOWNLOADER v{VERSION} ready ({backend.download_path})", level="ok")
+
+    def _t(self, key):
+        return self.backend._t(key)
+
+    def add_log(self, msg, level="info"):
+        """Append a timestamped log entry capped to 200 items."""
+        entry = {
+            "id": self._next_log_id,
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "level": level,
+            "msg": str(msg),
+        }
+        with self.lock:
+            self._next_log_id += 1
+            self.logs.append(entry)
+            if len(self.logs) > 200:
+                self.logs = self.logs[-200:]
+        return entry
+
+    def snapshot(self):
+        """Return JSON-serializable state snapshot for GET /api/state."""
+        sys_metrics = get_monolith_system_metrics()
+        with self.lock:
+            if sys_metrics and sys_metrics.get("mem_total_gb", 0) > 0:
+                self.mem_samples.append(sys_metrics["mem_percent"])
+                if len(self.mem_samples) > 30:
+                    self.mem_samples = self.mem_samples[-30:]
+            cookie_badge = self.backend.cookie_browser or (
+                "file" if self.backend.cookie_file else "none"
+            )
+            return {
+                "version": VERSION,
+                "framework_loaded": self.static_dir is not None,
+                "fonts_available": self.fonts_available,
+                "config": {
+                    "download_path": self.backend.download_path,
+                    "language": self.backend.language,
+                    "embed_metadata": self.backend.embed_metadata,
+                    "auto_check_updates": self.backend.auto_check_updates,
+                    "cookie_browser": self.backend.cookie_browser,
+                    "cookie_file": self.backend.cookie_file,
+                    "ui_mode": self.backend.ui_mode,
+                    "ui_scale": self.backend.ui_scale,
+                },
+                "telemetry": {
+                    "ytdlp_version": self.backend.ytdlp_version,
+                    "ytdlp_available": self.backend.ytdlp_available,
+                    "ffmpeg_available": self.backend.ffmpeg_available,
+                    "cookie_badge": cookie_badge,
+                    "system": sys_metrics,
+                    "mem_samples": list(self.mem_samples),
+                },
+                "job": {
+                    "running": self.job_running,
+                    "status_key": self.status_key,
+                    "status_label": self._t(self.status_key),
+                    "progress_pct": round(self.progress_pct, 1),
+                    "speed_str": self.speed_str,
+                    "eta_str": self.eta_str,
+                    "speed_samples": list(self.speed_samples),
+                },
+                "logs": list(self.logs),
+                "history": self.backend.load_history()[:50],
+                "updates": {
+                    "app_version": self.pending_app_update[0] if self.pending_app_update else None,
+                    "modules": [
+                        {"name": pkg, "current": cur, "latest": lat}
+                        for pkg, (cur, lat) in self.pending_module_updates.items()
+                    ],
+                },
+                "translations": dict(TRANSLATIONS.get(self.backend.language, TRANSLATIONS["en"])),
+            }
+
+    def fetch_info(self, raw_url):
+        """Fetch video metadata and available qualities synchronously for the HTTP API."""
+        cleaned = clean_url(raw_url)
+        if not is_valid_youtube_url(cleaned):
+            raise ValueError(self._t("invalid_url"))
+        self.add_log(f"{self._t('fetching_info')} ({cleaned})", level="info")
+        try:
+            info = self.backend.extract_video_metadata(cleaned)
+        except Exception as exc:
+            if is_safari_permission_error(exc):
+                hint = self._t("safari_permission_hint")
+                self.add_log(hint, level="error")
+                raise ValueError(hint) from exc
+            if is_youtube_auth_error(exc):
+                hint = self._t("youtube_auth_hint")
+                self.add_log(hint, level="error")
+                raise ValueError(hint) from exc
+            self.add_log(str(exc), level="error")
+            raise
+        if not info:
+            raise ValueError(self._t("fetch_fallback_warn"))
+        result = dict(info)
+        result["url"] = cleaned
+        self.add_log(f"✔ {result['title']}", level="ok")
+        return result
+
+    def inspect_playlist(self, raw_url):
+        """Inspect playlist metadata synchronously for the HTTP API."""
+        cleaned = clean_url(raw_url, preserve_playlist=True)
+        if not is_valid_youtube_url(cleaned):
+            raise ValueError(self._t("invalid_url"))
+        self.add_log(f"{self._t('fetching_info')} ({cleaned})", level="info")
+        try:
+            meta = self.backend.extract_playlist_metadata(cleaned)
+        except Exception as exc:
+            if is_safari_permission_error(exc):
+                hint = self._t("safari_permission_hint")
+                self.add_log(hint, level="error")
+                raise ValueError(hint) from exc
+            if is_youtube_auth_error(exc):
+                hint = self._t("youtube_auth_hint")
+                self.add_log(hint, level="error")
+                raise ValueError(hint) from exc
+            self.add_log(str(exc), level="error")
+            raise
+        if not meta or meta.get("count", 0) == 0:
+            raise ValueError(self._t("playlist_empty"))
+        self.add_log(f"✔ {meta['title']} ({meta['count']})", level="ok")
+        return {
+            "url": meta["url"],
+            "title": meta["title"],
+            "count": meta["count"],
+        }
+
+    def _set_job_progress(self, status_key, pct, speed_str, eta_str, speed_bytes=None):
+        with self.lock:
+            self.status_key = status_key
+            self.progress_pct = max(0.0, min(100.0, float(pct)))
+            self.speed_str = speed_str
+            self.eta_str = eta_str
+            if speed_bytes is not None and speed_bytes > 0:
+                self.speed_samples.append(round(float(speed_bytes) / (1024.0 * 1024.0), 3))
+                if len(self.speed_samples) > 30:
+                    self.speed_samples = self.speed_samples[-30:]
+
+    def start_download(self, payload):
+        """Validate and launch a background download job ('video', 'audio', 'playlist', 'bulk')."""
+        kind = str(payload.get("kind") or "video").strip().lower()
+        if kind not in ("video", "audio", "playlist", "bulk"):
+            raise ValueError("Unsupported download kind.")
+
+        with self.lock:
+            if self.job_running:
+                raise RuntimeError("A download job is already running.")
+            self.job_running = True
+            self.cancel_event.clear()
+            self.status_key = "tui_status_downloading"
+            self.progress_pct = 0.0
+            self.speed_str = "0 B/s"
+            self.eta_str = "N/A"
+            self.speed_samples = []
+
+        if kind in ("video", "audio"):
+            raw_url = str(payload.get("url") or "").strip()
+            cleaned = clean_url(raw_url)
+            if not is_valid_youtube_url(cleaned):
+                with self.lock:
+                    self.job_running = False
+                    self.status_key = "tui_status_error"
+                raise ValueError(self._t("invalid_url"))
+            quality = str(payload.get("quality") or "best")
+            audio_format = str(payload.get("audio_format") or "mp3")
+            title_hint = str(payload.get("title") or "").strip() or raw_url
+            fmt_type = "audio" if kind == "audio" else "video"
+            threading.Thread(
+                target=self._single_download_worker,
+                args=(raw_url, cleaned, fmt_type, quality, audio_format, title_hint),
+                daemon=True,
+            ).start()
+        elif kind == "playlist":
+            raw_url = str(payload.get("url") or "").strip()
+            cleaned = clean_url(raw_url, preserve_playlist=True)
+            if not is_valid_youtube_url(cleaned):
+                with self.lock:
+                    self.job_running = False
+                    self.status_key = "tui_status_error"
+                raise ValueError(self._t("invalid_url"))
+            fmt_type = "audio" if payload.get("format_type") == "audio" else "video"
+            playlist_items = format_playlist_items_range(
+                payload.get("playlist_start", 0),
+                payload.get("playlist_end", 0),
+            )
+            threading.Thread(
+                target=self._playlist_download_worker,
+                args=(cleaned, fmt_type, playlist_items),
+                daemon=True,
+            ).start()
+        else:
+            urls_text = str(payload.get("urls_text") or "")
+            raw_file = str(payload.get("file_path") or "").strip()
+            urls = [ln.strip() for ln in urls_text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            if not urls and raw_file:
+                fpath = normalize_user_path(raw_file)
+                if not fpath or not os.path.isfile(fpath):
+                    with self.lock:
+                        self.job_running = False
+                        self.status_key = "tui_status_error"
+                    raise ValueError(self._t("file_not_found"))
+                with open(fpath, "r", encoding="utf-8") as handle:
+                    urls = [ln.strip() for ln in handle if ln.strip() and not ln.lstrip().startswith("#")]
+            if not urls:
+                with self.lock:
+                    self.job_running = False
+                    self.status_key = "tui_status_error"
+                raise ValueError(self._t("bulk_no_urls"))
+            fmt_type = "audio" if payload.get("format_type") == "audio" else "video"
+            threading.Thread(
+                target=self._bulk_download_worker,
+                args=(urls, fmt_type),
+                daemon=True,
+            ).start()
+
+        return {"started": True, "kind": kind}
+
+    def _single_download_worker(self, raw_url, cleaned, format_type, quality, audio_format, title_hint):
+        self.add_log(
+            f"[↓] {cleaned} ({format_type}:{quality if format_type == 'video' else audio_format})",
+            level="info",
+        )
+        ydl_opts = build_ydl_opts(
+            download_path=self.backend.download_path,
+            format_type=format_type,
+            quality=quality,
+            audio_format=audio_format,
+            embed_metadata=self.backend.embed_metadata,
+            ffmpeg_available=self.backend.ffmpeg_available,
+            mutagen_available=MUTAGEN_AVAILABLE,
+            is_playlist=False,
+            cookie_browser=self.backend.cookie_browser,
+            cookie_file=self.backend.cookie_file,
+        )
+
+        def progress_hook(d):
+            if self.cancel_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+            status = d.get("status")
+            if status == "downloading":
+                pct = compute_progress_percent(d) or 0.0
+                spd = d.get("speed")
+                self._set_job_progress(
+                    "tui_status_downloading",
+                    pct,
+                    format_speed(spd),
+                    format_eta(d.get("eta")),
+                    speed_bytes=spd,
+                )
+            elif status == "finished":
+                self._set_job_progress(
+                    "tui_status_downloading",
+                    100.0,
+                    self._t("status_postprocessing"),
+                    "00:00",
+                )
+
+        ydl_opts["progress_hooks"] = [progress_hook]
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([cleaned])
+            hist_quality = audio_format.upper() if format_type == "audio" else quality
+            self.backend.save_to_history(raw_url, format_type, hist_quality, title_hint)
+            self._set_job_progress("tui_status_complete", 100.0, self._t("tui_status_complete"), "00:00")
+            self.add_log(f"✔ {self._t('download_complete')}", level="ok")
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self._set_job_progress("tui_status_cancelled", 0.0, "N/A", "N/A")
+                self.add_log(f"⚠ {self._t('download_interrupted')}", level="warn")
+            else:
+                self._set_job_progress("tui_status_error", 0.0, "N/A", "N/A")
+                self.add_log(f"✖ {exc}", level="error")
+                if is_safari_permission_error(exc):
+                    self.add_log(self._t("safari_permission_hint"), level="warn")
+                elif is_youtube_auth_error(exc):
+                    self.add_log(self._t("youtube_auth_hint"), level="warn")
+        finally:
+            with self.lock:
+                self.job_running = False
+
+    def _playlist_download_worker(self, cleaned, format_type, playlist_items=None):
+        range_tag = f" items={playlist_items}" if playlist_items else ""
+        self.add_log(f"[≡] {cleaned} ({format_type}{range_tag})", level="info")
+        try:
+            meta = self.backend.extract_playlist_metadata(cleaned)
+            if not meta or meta["count"] == 0:
+                raise ValueError(self._t("playlist_empty"))
+            total = meta["count"]
+            completed_ids = set()
+            anon_counter = [0]
+            lock = threading.Lock()
+            ydl_opts = build_ydl_opts(
+                download_path=self.backend.download_path,
+                format_type=format_type,
+                quality="best",
+                audio_format="mp3",
+                embed_metadata=self.backend.embed_metadata,
+                ffmpeg_available=self.backend.ffmpeg_available,
+                mutagen_available=MUTAGEN_AVAILABLE,
+                is_playlist=True,
+                cookie_browser=self.backend.cookie_browser,
+                cookie_file=self.backend.cookie_file,
+            )
+            if playlist_items:
+                ydl_opts["playlist_items"] = playlist_items
+
+            def _mark(info_dict):
+                vid_id = (info_dict or {}).get("id")
+                with lock:
+                    if not vid_id:
+                        anon_counter[0] += 1
+                        vid_id = f"anon_{anon_counter[0]}"
+                    completed_ids.add(vid_id)
+                    done = min(len(completed_ids), total)
+                self._set_job_progress(
+                    "tui_status_downloading",
+                    100.0 * done / total,
+                    f"{done}/{total}",
+                    "N/A",
+                )
+
+            def p_hook(d):
+                if self.cancel_event.is_set():
+                    raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+                status = d.get("status")
+                if status == "downloading":
+                    with lock:
+                        done = min(len(completed_ids), total)
+                    item_pct = compute_progress_percent(d) or 0.0
+                    overall_pct = min(100.0, ((done + item_pct / 100.0) / total) * 100.0)
+                    spd = d.get("speed")
+                    self._set_job_progress(
+                        "tui_status_downloading",
+                        overall_pct,
+                        f"{done + 1}/{total} • {format_speed(spd)}",
+                        format_eta(d.get("eta")),
+                        speed_bytes=spd,
+                    )
+                elif status == "finished" and not self.backend.ffmpeg_available:
+                    _mark(d.get("info_dict"))
+
+            def pp_hook(d):
+                if d.get("status") == "finished":
+                    _mark(d.get("info_dict"))
+
+            ydl_opts["progress_hooks"] = [p_hook]
+            if self.backend.ffmpeg_available:
+                ydl_opts["postprocessor_hooks"] = [pp_hook]
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([meta["url"]])
+
+            self.backend.save_to_history(cleaned, format_type, f"Playlist ({total})", meta["title"])
+            self._set_job_progress("tui_status_complete", 100.0, f"{total}/{total}", "00:00")
+            self.add_log(f"✔ {self._t('playlist_complete')}", level="ok")
+        except Exception as exc:
+            if self.cancel_event.is_set():
+                self._set_job_progress("tui_status_cancelled", 0.0, "N/A", "N/A")
+                self.add_log(f"⚠ {self._t('download_interrupted')}", level="warn")
+            else:
+                self._set_job_progress("tui_status_error", 0.0, "N/A", "N/A")
+                self.add_log(f"✖ {exc}", level="error")
+        finally:
+            with self.lock:
+                self.job_running = False
+
+    def _bulk_download_worker(self, urls, format_type):
+        total = len(urls)
+        succeeded = 0
+        failed = 0
+        skipped = 0
+        self.add_log(self._t("bulk_found_urls").format(total), level="info")
+        try:
+            for idx, raw_url in enumerate(urls, 1):
+                if self.cancel_event.is_set():
+                    break
+                cleaned = clean_url(raw_url)
+                if not is_valid_youtube_url(cleaned):
+                    skipped += 1
+                    self.add_log(f"✖ [{idx}/{total}] {self._t('invalid_url')}: {raw_url}", level="warn")
+                    continue
+                self.add_log(self._t("bulk_processing").format(idx, total, cleaned), level="info")
+                ydl_opts = build_ydl_opts(
+                    download_path=self.backend.download_path,
+                    format_type=format_type,
+                    quality="best",
+                    audio_format="mp3",
+                    embed_metadata=self.backend.embed_metadata,
+                    ffmpeg_available=self.backend.ffmpeg_available,
+                    mutagen_available=MUTAGEN_AVAILABLE,
+                    is_playlist=False,
+                    cookie_browser=self.backend.cookie_browser,
+                    cookie_file=self.backend.cookie_file,
+                )
+
+                def bulk_hook(d, item_idx=idx):
+                    if self.cancel_event.is_set():
+                        raise yt_dlp.utils.DownloadCancelled("Cancelled by user")
+                    if d.get("status") == "downloading":
+                        item_pct = compute_progress_percent(d) or 0.0
+                        overall_pct = min(100.0, (((item_idx - 1) + item_pct / 100.0) / total) * 100.0)
+                        spd = d.get("speed")
+                        self._set_job_progress(
+                            "tui_status_downloading",
+                            overall_pct,
+                            f"{item_idx}/{total} • {format_speed(spd)}",
+                            format_eta(d.get("eta")),
+                            speed_bytes=spd,
+                        )
+
+                ydl_opts["progress_hooks"] = [bulk_hook]
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        ydl.download([cleaned])
+                    succeeded += 1
+                    self.backend.save_to_history(raw_url, format_type, "best", raw_url)
+                except Exception as exc:
+                    if self.cancel_event.is_set():
+                        break
+                    failed += 1
+                    self.add_log(f"✖ [{idx}/{total}] {exc}", level="error")
+
+            if self.cancel_event.is_set():
+                self._set_job_progress("tui_status_cancelled", 0.0, "N/A", "N/A")
+                self.add_log(f"⚠ {self._t('download_interrupted')}", level="warn")
+            else:
+                summary = self._t("bulk_summary").format(succeeded, failed, skipped)
+                self._set_job_progress("tui_status_complete", 100.0, f"{succeeded}/{total}", "00:00")
+                self.add_log(f"✔ {summary}", level="ok")
+        finally:
+            with self.lock:
+                self.job_running = False
+
+    def cancel_job(self):
+        self.cancel_event.set()
+        self.add_log(f"⚠ {self._t('download_cancelled')}", level="warn")
+        return {"cancelled": True}
+
+    def update_settings(self, payload):
+        """Update and persist backend settings; triggers UI switch if requested."""
+        with self.lock:
+            if "download_path" in payload:
+                new_path = normalize_user_path(str(payload["download_path"]))
+                if not new_path:
+                    raise ValueError(self._t("error_creating_dir"))
+                try:
+                    os.makedirs(new_path, exist_ok=True)
+                except OSError as exc:
+                    raise ValueError(f"{self._t('error_creating_dir')}: {exc}") from exc
+                self.backend.download_path = new_path
+
+            if "language" in payload:
+                lang = str(payload["language"])
+                if lang in TRANSLATIONS:
+                    self.backend.language = lang
+
+            if "embed_metadata" in payload:
+                self.backend.embed_metadata = bool(payload["embed_metadata"])
+
+            if "auto_check_updates" in payload:
+                self.backend.auto_check_updates = bool(payload["auto_check_updates"])
+
+            if "ui_scale" in payload:
+                self.backend.ui_scale = clamp_ui_scale(payload["ui_scale"])
+
+            if "cookie_source" in payload:
+                src = str(payload["cookie_source"] or "none").strip().lower()
+                if src == "none":
+                    self.backend.cookie_browser = None
+                    self.backend.cookie_file = None
+                elif src == "file":
+                    cpath = normalize_user_path(str(payload.get("cookie_file") or ""))
+                    if not cpath or not os.path.isfile(cpath):
+                        raise ValueError(self._t("file_not_found"))
+                    self.backend.cookie_file = cpath
+                    self.backend.cookie_browser = None
+                elif src in SUPPORTED_COOKIE_BROWSERS:
+                    self.backend.cookie_browser = src
+                    self.backend.cookie_file = None
+                else:
+                    raise ValueError("Unsupported cookie source.")
+
+            switching_to = None
+            if "ui_mode" in payload:
+                new_mode = str(payload["ui_mode"])
+                if new_mode not in VALID_UI_MODES:
+                    raise ValueError(f"Invalid ui_mode: {new_mode}")
+                self.backend.ui_mode = new_mode
+                if payload.get("switch_now") and new_mode != "web":
+                    switching_to = new_mode
+
+            self.backend.save_config()
+
+        self.add_log(f"✔ {self._t('settings_saved')}", level="ok")
+        if switching_to:
+            self.exit_action = ("switch_ui", switching_to)
+            self.request_shutdown()
+        return {"saved": True, "switching_to": switching_to}
+
+    def run_startup_check(self):
+        """Check GitHub + PyPI concurrently on startup when enabled."""
+        def worker():
+            self.check_updates(target="all", quiet=True)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_updates(self, target="all", quiet=False):
+        """Check for app and/or library updates in background."""
+        if not quiet:
+            self.add_log(f"★ {self._t('checking_updates')}", level="info")
+        if target in ("all", "app"):
+            try:
+                rv, content = fetch_app_update(timeout=STARTUP_UPDATE_TIMEOUT if quiet else 10)
+                if rv and content and parse_version(rv) > parse_version(VERSION):
+                    with self.lock:
+                        self.pending_app_update = (rv, content)
+                    self.add_log(self._t("app_update_available").format(rv), level="warn")
+                elif not quiet:
+                    self.add_log(f"✔ {self._t('app_up_to_date')}", level="ok")
+            except Exception as exc:
+                if not quiet:
+                    self.add_log(f"✖ {self._t('github_error')}: {exc}", level="error")
+
+        if target in ("all", "libs"):
+            try:
+                mods = fetch_module_updates(
+                    timeout=STARTUP_UPDATE_TIMEOUT if quiet else 10,
+                    ignore_errors=quiet,
+                )
+                with self.lock:
+                    self.pending_module_updates = mods
+                if mods:
+                    self.add_log(
+                        self._t("tui_update_banner_libs").format(", ".join(mods.keys())),
+                        level="warn",
+                    )
+                elif not quiet:
+                    self.add_log(f"✔ {self._t('up_to_date')}", level="ok")
+            except Exception as exc:
+                if not quiet:
+                    self.add_log(f"✖ {self._t('updating_libs_check_error')}: {exc}", level="error")
+
+    def apply_update(self, target):
+        """Trigger app or module update on server exit."""
+        with self.lock:
+            if target == "app" and self.pending_app_update:
+                self.exit_action = ("apply_app_update", self.pending_app_update[1])
+            elif target == "libs" and self.pending_module_updates:
+                self.exit_action = ("apply_lib_updates", list(self.pending_module_updates.keys()))
+            else:
+                raise ValueError("No pending update available.")
+        self.request_shutdown()
+        return {"applying": target}
+
+    def request_shutdown(self):
+        """Shut down the local HTTP server gracefully after returning HTTP response."""
+        self.cancel_event.set()
+        srv = self.server
+        if srv is not None:
+            threading.Timer(0.15, srv.shutdown).start()
+
+
+def build_monolith_web_html(controller):
+    """Build the full Monolith UI v2.0 workbench page for YouTube Downloader."""
+    token_json = json.dumps(controller.api_token)
+    t_initial = controller._t
+    brand = f"MONOLITH // YT-DOWNLOADER v{VERSION}"
+    initial_scale = clamp_ui_scale(controller.backend.ui_scale)
+    return f"""<!DOCTYPE html>
+<html lang="{controller.backend.language}" style="--mono-scale: {initial_scale};">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{brand}</title>
+  <link rel="stylesheet" href="/monolith/monolith.css">
+  <script src="/monolith/monolith.js" defer></script>
+  <style>
+    .yt-sidebar-wrap {{ display: flex; flex-direction: column; height: 100%; justify-content: space-between; gap: calc(10px * var(--mono-scale, 1)); }}
+    .yt-nav-btn {{
+      width: 100%; display: flex; align-items: center; justify-content: space-between; text-align: left; font-family: var(--font-mono);
+      font-size: calc(11px * var(--mono-scale, 1)); padding: calc(7px * var(--mono-scale, 1)) calc(10px * var(--mono-scale, 1));
+      border-radius: var(--mono-radius); border: 1px solid transparent; border-left: calc(3px * var(--mono-scale, 1)) solid transparent;
+      background: transparent; color: var(--mono-text-secondary); cursor: pointer;
+    }}
+    .yt-nav-btn:hover {{ background: var(--mono-elevated); color: var(--mono-text); }}
+    .yt-nav-btn.is-active {{ background: var(--mono-elevated); color: var(--mono-accent); border-color: var(--mono-border); border-left-color: var(--mono-accent); }}
+    .yt-main-wrap {{ display: flex; flex-direction: column; gap: calc(14px * var(--mono-scale, 1)); max-width: calc(1080px * var(--mono-scale, 1)); margin: 0 auto; }}
+    .yt-view {{ display: none; flex-direction: column; gap: calc(14px * var(--mono-scale, 1)); }}
+    .yt-view.is-active {{ display: flex; }}
+    .yt-metric-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(calc(150px * var(--mono-scale, 1)), 1fr)); gap: calc(10px * var(--mono-scale, 1)); }}
+    .yt-metric-card {{ background: var(--mono-canvas); border: 1px solid var(--mono-border); border-radius: var(--mono-radius); padding: calc(9px * var(--mono-scale, 1)) calc(11px * var(--mono-scale, 1)); }}
+    .yt-metric-k {{ font-family: var(--font-mono); font-size: calc(10px * var(--mono-scale, 1)); color: var(--mono-muted); text-transform: uppercase; }}
+    .yt-metric-v {{ font-family: var(--font-mono); font-size: calc(13px * var(--mono-scale, 1)); font-weight: 600; color: var(--mono-hardware); margin-top: calc(3px * var(--mono-scale, 1)); word-break: break-word; }}
+    .yt-hidden {{ display: none !important; }}
+    .yt-banner {{ border-color: rgba(245, 165, 36, 0.55); background: var(--mono-elevated); }}
+    .yt-dock {{ position: sticky; bottom: 0; background: var(--mono-surface); z-index: 10; }}
+    .yt-pre {{ white-space: pre-wrap; font-family: var(--font-mono); font-size: calc(12px * var(--mono-scale, 1)); color: var(--mono-text-secondary); margin: 0; line-height: 1.5; }}
+    .yt-tab-panel {{ margin-top: calc(10px * var(--mono-scale, 1)); }}
+  </style>
+</head>
+<body>
+  <monolith-shell id="shell" brand="{brand}" status="READY">
+    <div slot="telemetry-right" class="mono-row" style="gap:calc(8px * var(--mono-scale, 1));">
+      <span class="mono-status-dot mono-status-dot--active" id="sys-dot"></span>
+      <span class="mono-badge yt-hidden" id="badge-sys"></span>
+      <span class="mono-badge" id="badge-ytdlp">YT-DLP</span>
+      <span class="mono-badge" id="badge-ffmpeg">FFMPEG</span>
+      <span class="mono-badge" id="badge-cookies">COOKIES</span>
+      <span class="mono-badge mono-badge--accent" id="badge-lang">EN</span>
+      <button type="button" class="mono-btn mono-btn-danger mono-btn--sm" id="btn-shutdown">{t_initial('web_btn_shutdown')}</button>
+    </div>
+
+    <div slot="sidebar" class="yt-sidebar-wrap">
+      <div class="mono-stack" style="gap:calc(5px * var(--mono-scale, 1));">
+        <div class="mono-section-title" id="nav-ops-title">{t_initial('tui_nav_operations')}</div>
+        <button type="button" class="yt-nav-btn is-active" data-view="view-video" id="nav-video"><span class="yt-nav-lbl"></span><span class="mono-kbd">1</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-audio" id="nav-audio"><span class="yt-nav-lbl"></span><span class="mono-kbd">2</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-playlist" id="nav-playlist"><span class="yt-nav-lbl"></span><span class="mono-kbd">3</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-bulk" id="nav-bulk"><span class="yt-nav-lbl"></span><span class="mono-kbd">4</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-history" id="nav-history"><span class="yt-nav-lbl"></span><span class="mono-kbd">5</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-settings" id="nav-settings"><span class="yt-nav-lbl"></span><span class="mono-kbd">6</span></button>
+        <button type="button" class="yt-nav-btn" data-view="view-about" id="nav-about"><span class="yt-nav-lbl"></span><span class="mono-kbd">7</span></button>
+      </div>
+      <div class="mono-stack" style="gap:calc(6px * var(--mono-scale, 1)); border-top:1px solid var(--mono-border); padding-top:calc(10px * var(--mono-scale, 1));">
+        <button type="button" class="mono-btn mono-btn--sm" id="btn-toggle-expert">{t_initial('web_mode_standard')}</button>
+        <div class="mono-hint mono-font" id="sidebar-path" style="word-break:break-all;"></div>
+        <div class="mono-hint mono-font" id="sidebar-fw"></div>
+        <div class="mono-hint mono-font" id="sidebar-fonts"></div>
+      </div>
+    </div>
+
+    <div class="yt-main-wrap">
+      <section class="mono-card yt-banner yt-hidden" id="update-banner">
+        <div class="mono-row" style="justify-content:space-between;">
+          <span class="mono-font" style="color:var(--mono-accent); font-size:calc(12px * var(--mono-scale, 1));" id="update-banner-text"></span>
+          <div class="mono-row">
+            <button type="button" class="mono-btn mono-btn-primary mono-btn--sm yt-hidden" id="btn-apply-app"></button>
+            <button type="button" class="mono-btn mono-btn-success mono-btn--sm yt-hidden" id="btn-apply-libs"></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Expert System Telemetry Card -->
+      <section class="mono-card mono-stack expert-only" id="expert-telemetry-card" style="background:var(--mono-elevated);">
+        <div class="mono-row" style="justify-content:space-between;">
+          <div class="mono-section-title" id="lbl-sys-telemetry"></div>
+          <span class="mono-badge" id="badge-sys-scale">100%</span>
+        </div>
+        <div class="yt-metric-grid">
+          <div class="yt-metric-card">
+            <div class="yt-metric-k" id="lbl-sys-mem"></div>
+            <div class="yt-metric-v" id="val-sys-mem">—</div>
+            <monolith-bar id="sys-mem-bar" total="100" style="margin-top:6px;"></monolith-bar>
+          </div>
+          <div class="yt-metric-card">
+            <div class="yt-metric-k" id="lbl-sys-load"></div>
+            <div class="yt-metric-v" id="val-sys-load" style="color:var(--mono-active);">—</div>
+          </div>
+          <div class="yt-metric-card">
+            <div class="yt-metric-k">RAM %</div>
+            <monolith-sparkline id="sys-mem-spark" color="var(--mono-hardware)" width="100%" height="26"></monolith-sparkline>
+          </div>
+        </div>
+      </section>
+
+      <!-- Video View -->
+      <section class="yt-view is-active" id="view-video">
+        <form id="form-video" class="mono-card mono-form" novalidate>
+          <div class="mono-section-title" id="lbl-video-head"></div>
+          <div class="mono-field">
+            <label class="mono-label mono-label--required" for="video-url" id="lbl-video-url"></label>
+            <div class="mono-input-group">
+              <span class="mono-input-addon">URL</span>
+              <input id="video-url" name="url" class="mono-input" type="url" placeholder="https://www.youtube.com/watch?v=..." required>
+              <button type="button" class="mono-btn" id="btn-video-fetch"></button>
+            </div>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-field">
+            <label class="mono-label" for="video-quality" id="lbl-video-quality"></label>
+            <select id="video-quality" name="quality" class="mono-select"></select>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-row">
+            <button type="submit" class="mono-btn mono-btn-primary" id="btn-video-dl"></button>
+            <button type="button" class="mono-btn mono-btn-danger" id="btn-video-cancel" disabled></button>
+          </div>
+        </form>
+        <div class="mono-card mono-stack">
+          <div class="mono-section-title" id="lbl-video-info-head"></div>
+          <div id="video-title" style="font-weight:600; color:var(--mono-text);">—</div>
+          <div class="yt-metric-grid">
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-vm-ch"></div><div class="yt-metric-v" id="vm-ch">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-vm-dur"></div><div class="yt-metric-v" id="vm-dur" style="color:var(--mono-accent);">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-vm-views"></div><div class="yt-metric-v" id="vm-views" style="color:var(--mono-active);">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-vm-date"></div><div class="yt-metric-v" id="vm-date" style="color:var(--mono-text);">—</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Audio View -->
+      <section class="yt-view" id="view-audio">
+        <form id="form-audio" class="mono-card mono-form" novalidate>
+          <div class="mono-section-title" id="lbl-audio-head"></div>
+          <div class="mono-field">
+            <label class="mono-label mono-label--required" for="audio-url" id="lbl-audio-url"></label>
+            <div class="mono-input-group">
+              <span class="mono-input-addon">URL</span>
+              <input id="audio-url" name="url" class="mono-input" type="url" placeholder="https://www.youtube.com/watch?v=..." required>
+              <button type="button" class="mono-btn" id="btn-audio-fetch"></button>
+            </div>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-field">
+            <label class="mono-label" for="audio-fmt" id="lbl-audio-fmt"></label>
+            <select id="audio-fmt" name="audio_format" class="mono-select">
+              <option value="mp3">MP3</option>
+              <option value="m4a">M4A</option>
+              <option value="flac">FLAC</option>
+              <option value="wav">WAV</option>
+            </select>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-hint" id="audio-tag-note"></div>
+          <div class="mono-row">
+            <button type="submit" class="mono-btn mono-btn-primary" id="btn-audio-dl"></button>
+            <button type="button" class="mono-btn mono-btn-danger" id="btn-audio-cancel" disabled></button>
+          </div>
+        </form>
+        <div class="mono-card mono-stack">
+          <div class="mono-section-title" id="lbl-audio-info-head"></div>
+          <div id="audio-title" style="font-weight:600; color:var(--mono-text);">—</div>
+          <div class="yt-metric-grid">
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-am-ch"></div><div class="yt-metric-v" id="am-ch">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-am-dur"></div><div class="yt-metric-v" id="am-dur" style="color:var(--mono-accent);">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-am-views"></div><div class="yt-metric-v" id="am-views" style="color:var(--mono-active);">—</div></div>
+            <div class="yt-metric-card"><div class="yt-metric-k" id="lbl-am-date"></div><div class="yt-metric-v" id="am-date" style="color:var(--mono-text);">—</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Playlist View -->
+      <section class="yt-view" id="view-playlist">
+        <form id="form-playlist" class="mono-card mono-form" novalidate>
+          <div class="mono-section-title" id="lbl-pl-head"></div>
+          <div class="mono-field">
+            <label class="mono-label mono-label--required" for="pl-url" id="lbl-pl-url"></label>
+            <div class="mono-input-group">
+              <span class="mono-input-addon">LIST</span>
+              <input id="pl-url" name="url" class="mono-input" type="url" placeholder="https://www.youtube.com/playlist?list=..." required>
+              <button type="button" class="mono-btn" id="btn-pl-inspect"></button>
+            </div>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-field">
+            <label class="mono-label" for="pl-fmt" id="lbl-pl-fmt"></label>
+            <select id="pl-fmt" name="format_type" class="mono-select">
+              <option value="video"></option>
+              <option value="audio"></option>
+            </select>
+            <div class="mono-error"></div>
+          </div>
+          <div class="mono-card expert-only" style="background:var(--mono-canvas);">
+            <div class="mono-hint" id="lbl-pl-range-note" style="margin-bottom:8px;"></div>
+            <div class="mono-row">
+              <monolith-stepper id="step-pl-start" label="Start" value="0" min="0" max="9999" step="1" decimals="0"></monolith-stepper>
+              <monolith-stepper id="step-pl-end" label="End" value="0" min="0" max="9999" step="1" decimals="0"></monolith-stepper>
+            </div>
+          </div>
+          <div class="mono-font" id="pl-info-box" style="font-size:calc(12px * var(--mono-scale, 1)); color:var(--mono-hardware);">—</div>
+          <div class="mono-row">
+            <button type="submit" class="mono-btn mono-btn-primary" id="btn-pl-dl"></button>
+            <button type="button" class="mono-btn mono-btn-danger" id="btn-pl-cancel" disabled></button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Bulk View -->
+      <section class="yt-view" id="view-bulk">
+        <div class="mono-card mono-stack">
+          <div class="mono-section-title" id="lbl-bulk-head"></div>
+          <monolith-tabs id="bulk-tabs" active="tab-paste">
+            <div data-tab-panel="tab-paste" data-tab-label="Paste URLs" class="yt-tab-panel">
+              <div class="mono-field">
+                <label class="mono-label" for="bulk-urls" id="lbl-bulk-urls"></label>
+                <textarea id="bulk-urls" class="mono-textarea" placeholder="https://youtu.be/...&#10;https://www.youtube.com/watch?v=..."></textarea>
+              </div>
+            </div>
+            <div data-tab-panel="tab-file" data-tab-label="Local .txt File" class="yt-tab-panel" style="display:none;">
+              <div class="mono-field">
+                <label class="mono-label" for="bulk-file" id="lbl-bulk-file"></label>
+                <input id="bulk-file" class="mono-input" type="text" placeholder="/path/to/urls.txt">
+              </div>
+            </div>
+          </monolith-tabs>
+          <div class="mono-field">
+            <label class="mono-label" for="bulk-fmt" id="lbl-bulk-fmt"></label>
+            <select id="bulk-fmt" class="mono-select">
+              <option value="video"></option>
+              <option value="audio"></option>
+            </select>
+          </div>
+          <div class="mono-row">
+            <button type="button" class="mono-btn mono-btn-primary" id="btn-bulk-start"></button>
+            <button type="button" class="mono-btn mono-btn-danger" id="btn-bulk-cancel" disabled></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- History View -->
+      <section class="yt-view" id="view-history">
+        <div class="mono-card mono-stack">
+          <div class="mono-row" style="justify-content:space-between;">
+            <div>
+              <div class="mono-section-title" id="lbl-hist-head"></div>
+              <div class="mono-hint" id="lbl-hist-hint" style="margin-top:3px;"></div>
+            </div>
+            <div class="mono-row">
+              <button type="button" class="mono-btn mono-btn--sm" id="btn-hist-refresh"></button>
+              <button type="button" class="mono-btn mono-btn-danger mono-btn--sm" id="btn-hist-clear"></button>
+            </div>
+          </div>
+          <monolith-table id="hist-table" searchable page-size="10"></monolith-table>
+        </div>
+      </section>
+
+      <!-- Settings View -->
+      <section class="yt-view" id="view-settings">
+        <div class="mono-card mono-stack">
+          <div class="mono-section-title" id="lbl-set-head"></div>
+          <monolith-tabs id="settings-tabs" active="tab-general">
+            <div data-tab-panel="tab-general" data-tab-label="General & Scale" class="yt-tab-panel mono-stack">
+              <div class="mono-field">
+                <label class="mono-label" for="set-path" id="lbl-set-path"></label>
+                <div class="mono-input-group">
+                  <span class="mono-input-addon">DIR</span>
+                  <input id="set-path" class="mono-input" type="text">
+                  <button type="button" class="mono-btn mono-btn-primary" id="btn-set-path"></button>
+                </div>
+              </div>
+              <div class="mono-form-grid">
+                <div class="mono-field">
+                  <label class="mono-label" for="set-ui-mode" id="lbl-set-ui"></label>
+                  <div class="mono-row">
+                    <select id="set-ui-mode" class="mono-select" style="flex:1;"></select>
+                    <button type="button" class="mono-btn mono-btn-primary" id="btn-set-ui-switch"></button>
+                  </div>
+                </div>
+                <div class="mono-field">
+                  <label class="mono-label" for="set-lang" id="lbl-set-lang"></label>
+                  <select id="set-lang" class="mono-select">
+                    <option value="en">English</option>
+                    <option value="ru">Русский</option>
+                  </select>
+                </div>
+              </div>
+              <div class="mono-field">
+                <label class="mono-label" id="lbl-set-scale"></label>
+                <div class="mono-row">
+                  <monolith-stepper id="step-ui-scale" label="Scale" value="{initial_scale:.2f}" min="0.75" max="2.00" step="0.05" decimals="2"></monolith-stepper>
+                  <div class="mono-btn-group" role="group" aria-label="UI scale presets">
+                    <button type="button" class="mono-btn mono-btn--sm" data-scale="0.85">85%</button>
+                    <button type="button" class="mono-btn mono-btn--sm" data-scale="1.00">100%</button>
+                    <button type="button" class="mono-btn mono-btn--sm" data-scale="1.25">125%</button>
+                    <button type="button" class="mono-btn mono-btn--sm" data-scale="1.50">150%</button>
+                  </div>
+                  <button type="button" class="mono-btn mono-btn--sm" id="btn-scale-reset"></button>
+                </div>
+              </div>
+              <div class="mono-row" style="gap:calc(20px * var(--mono-scale, 1));">
+                <label class="mono-row" style="cursor:pointer; font-size:calc(12px * var(--mono-scale, 1));">
+                  <input id="set-meta" class="mono-toggle" type="checkbox">
+                  <span id="lbl-set-meta"></span>
+                </label>
+                <label class="mono-row" style="cursor:pointer; font-size:calc(12px * var(--mono-scale, 1));">
+                  <input id="set-autoupd" class="mono-toggle" type="checkbox">
+                  <span id="lbl-set-autoupd"></span>
+                </label>
+              </div>
+            </div>
+
+            <div data-tab-panel="tab-auth-updates" data-tab-label="Cookies & Updates" class="yt-tab-panel mono-stack" style="display:none;">
+              <div class="mono-section-title" id="lbl-cookie-head"></div>
+              <div class="mono-hint" id="lbl-cookie-note"></div>
+              <div class="mono-form-grid">
+                <div class="mono-field">
+                  <label class="mono-label" for="set-cookie-src" id="lbl-cookie-src"></label>
+                  <select id="set-cookie-src" class="mono-select"></select>
+                </div>
+                <div class="mono-field yt-hidden" id="cookie-file-wrap">
+                  <label class="mono-label" for="set-cookie-file">cookies.txt</label>
+                  <input id="set-cookie-file" class="mono-input" type="text" placeholder="/path/to/cookies.txt">
+                </div>
+              </div>
+              <div class="mono-row">
+                <button type="button" class="mono-btn mono-btn-primary" id="btn-set-cookies"></button>
+                <button type="button" class="mono-btn" id="btn-check-libs"></button>
+                <button type="button" class="mono-btn" id="btn-check-app"></button>
+              </div>
+            </div>
+          </monolith-tabs>
+        </div>
+      </section>
+
+      <!-- About View -->
+      <section class="yt-view" id="view-about">
+        <div class="mono-card mono-stack">
+          <div class="mono-section-title" id="lbl-about-head"></div>
+          <pre class="yt-pre" id="about-body"></pre>
+        </div>
+      </section>
+
+      <!-- Live Telemetry & Console Dock -->
+      <section class="mono-card mono-stack yt-dock">
+        <div class="mono-row" style="justify-content:space-between;">
+          <div class="mono-row" style="flex:1; min-width:240px;">
+            <span class="mono-badge" id="dl-status-badge">IDLE</span>
+            <div style="flex:1; min-width:140px;">
+              <monolith-bar id="dl-bar" total="100"></monolith-bar>
+            </div>
+            <span class="mono-font" style="font-size:calc(11px * var(--mono-scale, 1)); color:var(--mono-hardware);" id="dl-meta">0% • N/A • ETA: N/A</span>
+          </div>
+          <monolith-sparkline id="dl-spark" color="var(--mono-hardware)" width="170" height="24"></monolith-sparkline>
+        </div>
+        <monolith-console id="dl-console" title="MONOLITH TELEMETRY LOG" max-lines="200"></monolith-console>
+      </section>
+    </div>
+  </monolith-shell>
+
+  <script>
+  (function () {{
+    const TOKEN = {token_json};
+    let state = null;
+    let lastLogId = 0;
+    let lastHistorySig = '';
+    let cachedVideoTitle = '';
+    let cachedAudioTitle = '';
+    let settingsInitialized = false;
+
+    const $ = (id) => document.getElementById(id);
+
+    function toast(msg, level = 'INFO') {{
+      if (window.MonolithWeb && typeof window.MonolithWeb.toast === 'function') {{
+        window.MonolithWeb.toast(msg, {{ level }});
+      }}
+    }}
+
+    async function confirmAction(opts) {{
+      if (window.MonolithWeb && typeof window.MonolithWeb.confirm === 'function') {{
+        return await window.MonolithWeb.confirm(opts);
+      }}
+      return true;
+    }}
+
+    function validateFormEl(formEl) {{
+      if (window.MonolithWeb && typeof window.MonolithWeb.validateForm === 'function') {{
+        return window.MonolithWeb.validateForm(formEl);
+      }}
+      return {{ valid: true, data: {{}}, errors: {{}} }};
+    }}
+
+    function syncScaleUI(scaleVal) {{
+      const s = window.MonolithWeb && typeof window.MonolithWeb.clampScale === 'function'
+        ? window.MonolithWeb.clampScale(scaleVal)
+        : Number(scaleVal) || 1.0;
+      if (window.MonolithWeb && typeof window.MonolithWeb.setScale === 'function') {{
+        window.MonolithWeb.setScale(s, {{ persist: true }});
+      }} else {{
+        document.documentElement.style.setProperty('--mono-scale', String(s));
+      }}
+      const st = $('step-ui-scale');
+      if (st && Math.abs(Number(st.value) - s) > 0.005) st.value = s;
+      const pct = Math.round(s * 100);
+      $('badge-sys-scale').textContent = `${{pct}}%`;
+      document.querySelectorAll('[data-scale]').forEach((btn) => {{
+        const match = Math.abs(parseFloat(btn.dataset.scale) - s) < 0.015;
+        btn.classList.toggle('mono-btn-primary', match);
+      }});
+    }}
+
+    async function apiGet(path) {{
+      const res = await fetch(path, {{ cache: 'no-store' }});
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }}
+
+    async function apiPost(path, body = {{}}) {{
+      const res = await fetch(path, {{
+        method: 'POST',
+        headers: {{
+          'Content-Type': 'application/json',
+          'X-Monolith-Token': TOKEN,
+        }},
+        body: JSON.stringify(body),
+      }});
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      return data;
+    }}
+
+    function t(key) {{
+      return (state && state.translations && state.translations[key]) || key;
+    }}
+
+    function switchView(viewId) {{
+      document.querySelectorAll('.yt-view').forEach((el) => el.classList.toggle('is-active', el.id === viewId));
+      document.querySelectorAll('.yt-nav-btn').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.view === viewId));
+    }}
+
+    function updateAudioTagHint() {{
+      if (!state) return;
+      const fmt = $('audio-fmt').value;
+      const noteEl = $('audio-tag-note');
+      if (!state.config.embed_metadata) noteEl.textContent = t('tui_audio_tag_off');
+      else if (fmt === 'wav') noteEl.textContent = t('tui_audio_wav_hint');
+      else noteEl.textContent = t('tui_audio_tag_on');
+    }}
+
+    function populateSelectOptions(selectEl, items, preserveValue) {{
+      const cur = preserveValue !== undefined ? preserveValue : selectEl.value;
+      selectEl.textContent = '';
+      for (const [label, value] of items) {{
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        selectEl.appendChild(opt);
+      }}
+      if (items.some((x) => x[1] === cur)) selectEl.value = cur;
+    }}
+
+    function renderHistoryTable(rows) {{
+      const tbl = $('hist-table');
+      if (!tbl) return;
+      const sig = JSON.stringify([state && state.config.language, rows || []]);
+      if (sig === lastHistorySig) return;
+      lastHistorySig = sig;
+      const badgeTone = {{}};
+      badgeTone[t('video_label')] = 'hardware';
+      badgeTone[t('audio_label')] = 'accent';
+      tbl.columns = [
+        {{ key: 'num', label: '#', numeric: true }},
+        {{ key: 'title', label: t('col_title') }},
+        {{ key: 'format', label: t('col_format'), badge: badgeTone }},
+        {{ key: 'quality', label: t('col_quality') }},
+        {{ key: 'date', label: t('col_date') }},
+      ];
+      tbl.setAttribute('empty-text', t('no_history'));
+      tbl.rows = (rows || []).map((item, idx) => ({{
+        num: idx + 1,
+        title: item.title || item.url || 'Unknown',
+        format: item.format === 'audio' ? t('audio_label') : t('video_label'),
+        quality: String(item.quality || 'best'),
+        date: String(item.timestamp || '').slice(0, 10),
+        _url: item.url || '',
+        _fmt: item.format || 'video',
+      }}));
+    }}
+
+    function applyLabelsAndState(s) {{
+      state = s;
+      document.documentElement.lang = s.config.language;
+
+      const navMap = [
+        ['nav-video', 'tui_nav_video'], ['nav-audio', 'tui_nav_audio'],
+        ['nav-playlist', 'tui_nav_playlist'], ['nav-bulk', 'tui_nav_bulk'],
+        ['nav-history', 'tui_nav_history'], ['nav-settings', 'tui_nav_settings'],
+        ['nav-about', 'tui_nav_about'],
+      ];
+      for (const [id, key] of navMap) {{
+        const lbl = $(id).querySelector('.yt-nav-lbl');
+        const cleanText = t(key).replace(/^F\\d+\\s+/, '');
+        if (lbl) lbl.textContent = cleanText;
+        else $(id).textContent = cleanText;
+      }}
+
+      $('nav-ops-title').textContent = t('tui_nav_operations');
+      $('btn-shutdown').textContent = t('web_btn_shutdown');
+      $('btn-toggle-expert').textContent = document.body.classList.contains('expert-mode') ? t('web_mode_expert') : t('web_mode_standard');
+      $('sidebar-path').textContent = s.config.download_path;
+      $('sidebar-fw').textContent = s.framework_loaded ? t('web_framework_loaded') : t('web_framework_fallback');
+      $('sidebar-fonts').textContent = s.fonts_available ? t('web_fonts_offline') : t('web_fonts_system');
+
+      const ytdlpB = $('badge-ytdlp');
+      ytdlpB.textContent = `YT-DLP ${{s.telemetry.ytdlp_version}}`;
+      ytdlpB.className = s.telemetry.ytdlp_available ? 'mono-badge mono-badge--active' : 'mono-badge mono-badge--danger';
+
+      const ffB = $('badge-ffmpeg');
+      ffB.textContent = s.telemetry.ffmpeg_available ? 'FFMPEG OK' : 'FFMPEG MISSING';
+      ffB.className = s.telemetry.ffmpeg_available ? 'mono-badge mono-badge--active' : 'mono-badge mono-badge--danger';
+
+      $('badge-cookies').textContent = `COOKIES ${{s.telemetry.cookie_badge}}`;
+      $('badge-lang').textContent = s.config.language.toUpperCase();
+
+      // Host System Telemetry (monolith_ui.telemetry)
+      const sys = s.telemetry && s.telemetry.system;
+      const sysBadge = $('badge-sys');
+      if (sys && sys.mem_total_gb > 0) {{
+        sysBadge.classList.remove('yt-hidden');
+        sysBadge.textContent = `MEM ${{sys.mem_used_gb.toFixed(1)}}/${{sys.mem_total_gb.toFixed(1)}}G | LOAD ${{sys.load_1m.toFixed(2)}}`;
+        $('val-sys-mem').textContent = `${{sys.mem_used_gb.toFixed(1)}} / ${{sys.mem_total_gb.toFixed(1)}} GB (${{sys.mem_percent.toFixed(0)}}%)`;
+        $('val-sys-load').textContent = `${{sys.load_1m.toFixed(2)}}`;
+        const memBar = $('sys-mem-bar');
+        if (memBar && 'segments' in memBar) {{
+          memBar.total = 100;
+          memBar.segments = [[sys.mem_percent, sys.mem_percent > 85 ? '#F25F5C' : '#38BDF8']];
+        }}
+        const memSpark = $('sys-mem-spark');
+        if (memSpark && 'values' in memSpark) {{
+          memSpark.values = Array.isArray(s.telemetry.mem_samples) ? s.telemetry.mem_samples : [];
+        }}
+      }} else {{
+        sysBadge.classList.add('yt-hidden');
+      }}
+
+      $('lbl-sys-telemetry').textContent = t('web_sys_telemetry');
+      $('lbl-sys-mem').textContent = t('web_sys_memory');
+      $('lbl-sys-load').textContent = t('web_sys_load');
+
+      $('lbl-video-head').textContent = t('download_video').toUpperCase();
+      $('lbl-video-url').textContent = t('enter_url');
+      $('btn-video-fetch').textContent = t('tui_btn_fetch');
+      $('lbl-video-quality').textContent = t('select_quality');
+      $('btn-video-dl').textContent = t('tui_btn_download');
+      $('btn-video-cancel').textContent = t('tui_btn_cancel');
+      $('lbl-video-info-head').textContent = t('video_info').toUpperCase();
+      $('lbl-vm-ch').textContent = t('col_channel');
+      $('lbl-vm-dur').textContent = t('col_duration');
+      $('lbl-vm-views').textContent = t('col_views');
+      $('lbl-vm-date').textContent = t('col_upload_date');
+      if ($('video-quality').options.length === 0) {{
+        populateSelectOptions($('video-quality'), [[t('best_quality'), 'best'], ['4K (2160p)', '2160'], ['1080p', '1080'], ['720p', '720']], 'best');
+      }} else {{
+        $('video-quality').options[0].textContent = t('best_quality');
+      }}
+
+      $('lbl-audio-head').textContent = t('download_audio').toUpperCase();
+      $('lbl-audio-url').textContent = t('enter_url');
+      $('btn-audio-fetch').textContent = t('tui_btn_fetch');
+      $('lbl-audio-fmt').textContent = t('select_audio_format');
+      $('btn-audio-dl').textContent = t('tui_btn_download');
+      $('btn-audio-cancel').textContent = t('tui_btn_cancel');
+      $('lbl-audio-info-head').textContent = t('video_info').toUpperCase();
+      $('lbl-am-ch').textContent = t('col_channel');
+      $('lbl-am-dur').textContent = t('col_duration');
+      $('lbl-am-views').textContent = t('col_views');
+      $('lbl-am-date').textContent = t('col_upload_date');
+      updateAudioTagHint();
+
+      $('lbl-pl-head').textContent = t('download_playlist').toUpperCase();
+      $('lbl-pl-url').textContent = t('enter_url');
+      $('btn-pl-inspect').textContent = t('tui_btn_inspect');
+      $('lbl-pl-fmt').textContent = t('tui_playlist_format');
+      $('lbl-pl-range-note').textContent = t('web_pl_range_note');
+      $('step-pl-start').setAttribute('label', t('web_pl_start'));
+      $('step-pl-end').setAttribute('label', t('web_pl_end'));
+      populateSelectOptions($('pl-fmt'), [[t('bulk_video_best'), 'video'], [t('bulk_audio_mp3'), 'audio']]);
+      $('btn-pl-dl').textContent = t('tui_btn_download');
+      $('btn-pl-cancel').textContent = t('tui_btn_cancel');
+
+      $('lbl-bulk-head').textContent = t('bulk_download').toUpperCase();
+      if ($('bulk-tabs') && typeof $('bulk-tabs').setTabs === 'function') {{
+        $('bulk-tabs').setTabs([
+          {{ id: 'tab-paste', label: t('web_tab_paste') }},
+          {{ id: 'tab-file', label: t('web_tab_file') }},
+        ]);
+      }}
+      $('lbl-bulk-urls').textContent = t('web_bulk_urls_label');
+      $('lbl-bulk-file').textContent = t('file_path');
+      $('lbl-bulk-fmt').textContent = t('bulk_select_format');
+      populateSelectOptions($('bulk-fmt'), [[t('bulk_video_best'), 'video'], [t('bulk_audio_mp3'), 'audio']]);
+      $('btn-bulk-start').textContent = t('tui_btn_start_bulk');
+      $('btn-bulk-cancel').textContent = t('tui_btn_cancel');
+
+      $('lbl-hist-head').textContent = t('history_title').toUpperCase();
+      $('lbl-hist-hint').textContent = t('web_history_hint');
+      $('btn-hist-refresh').textContent = t('tui_btn_refresh');
+      $('btn-hist-clear').textContent = t('tui_btn_clear_history');
+      renderHistoryTable(s.history);
+
+      $('lbl-set-head').textContent = t('settings').toUpperCase();
+      if ($('settings-tabs') && typeof $('settings-tabs').setTabs === 'function') {{
+        $('settings-tabs').setTabs([
+          {{ id: 'tab-general', label: t('web_tab_general') }},
+          {{ id: 'tab-auth-updates', label: t('web_tab_auth_updates') }},
+        ]);
+      }}
+      $('lbl-set-path').textContent = t('download_path');
+      $('btn-set-path').textContent = t('tui_btn_save');
+      $('lbl-set-ui').textContent = t('ui_mode');
+      $('btn-set-ui-switch').textContent = t('web_switch_now');
+      $('lbl-set-lang').textContent = t('change_lang');
+      $('lbl-set-scale').textContent = t('web_ui_scale');
+      $('step-ui-scale').setAttribute('label', t('web_ui_scale'));
+      $('btn-scale-reset').textContent = t('web_ui_scale_reset');
+      $('lbl-set-meta').textContent = t('embed_metadata');
+      $('lbl-set-autoupd').textContent = t('auto_check_updates');
+      $('lbl-cookie-head').textContent = t('youtube_cookies').toUpperCase();
+      $('lbl-cookie-note').textContent = t('cookie_menu_note');
+      $('lbl-cookie-src').textContent = t('tui_select_browser');
+      $('btn-set-cookies').textContent = t('tui_btn_save');
+      $('btn-check-libs').textContent = t('check_updates');
+      $('btn-check-app').textContent = t('check_github');
+
+      populateSelectOptions(
+        $('set-ui-mode'),
+        [[t('ui_mode_classic'), 'classic'], [t('ui_mode_monolith'), 'monolith'], [t('ui_mode_web'), 'web']],
+        settingsInitialized ? undefined : s.config.ui_mode
+      );
+      populateSelectOptions(
+        $('set-cookie-src'),
+        [
+          [t('cookie_opt_none'), 'none'], ['Chrome', 'chrome'], ['Safari', 'safari'],
+          ['Firefox', 'firefox'], ['Brave', 'brave'], ['Edge', 'edge'], [t('cookie_opt_file'), 'file'],
+        ],
+        settingsInitialized ? undefined : (s.config.cookie_browser || (s.config.cookie_file ? 'file' : 'none'))
+      );
+
+      if (!settingsInitialized) {{
+        $('set-path').value = s.config.download_path;
+        $('set-lang').value = s.config.language;
+        $('set-meta').checked = !!s.config.embed_metadata;
+        $('set-autoupd').checked = !!s.config.auto_check_updates;
+        $('set-cookie-file').value = s.config.cookie_file || '';
+        $('cookie-file-wrap').classList.toggle('yt-hidden', $('set-cookie-src').value !== 'file');
+        syncScaleUI(s.config.ui_scale || 1.0);
+        settingsInitialized = true;
+      }}
+
+      $('lbl-about-head').textContent = t('about').toUpperCase();
+      $('about-body').textContent = t('about_text');
+
+      // Update banner
+      const updParts = [];
+      $('btn-apply-app').classList.toggle('yt-hidden', !s.updates.app_version);
+      $('btn-apply-libs').classList.toggle('yt-hidden', !(s.updates.modules && s.updates.modules.length));
+      if (s.updates.app_version) {{
+        updParts.push(t('tui_update_banner_app').replace('{{}}', s.updates.app_version));
+        $('btn-apply-app').textContent = t('tui_apply_app_update');
+      }}
+      if (s.updates.modules && s.updates.modules.length) {{
+        updParts.push(t('tui_update_banner_libs').replace('{{}}', s.updates.modules.map((m) => m.name).join(', ')));
+        $('btn-apply-libs').textContent = t('tui_apply_lib_updates');
+      }}
+      $('update-banner-text').textContent = updParts.join('  |  ');
+      $('update-banner').classList.toggle('yt-hidden', updParts.length === 0);
+
+      // Job buttons & live telemetry dock
+      const running = !!s.job.running;
+      ['btn-video-fetch', 'btn-video-dl', 'btn-audio-fetch', 'btn-audio-dl', 'btn-pl-inspect', 'btn-pl-dl', 'btn-bulk-start'].forEach((id) => {{
+        $(id).disabled = running;
+      }});
+      ['btn-video-cancel', 'btn-audio-cancel', 'btn-pl-cancel', 'btn-bulk-cancel'].forEach((id) => {{
+        $(id).disabled = !running;
+      }});
+
+      const stBadge = $('dl-status-badge');
+      const shell = $('shell');
+      stBadge.textContent = s.job.status_label;
+      if (s.job.status_key === 'tui_status_error') {{
+        stBadge.className = 'mono-badge mono-badge--danger';
+        shell.setAttribute('status', 'ERROR');
+        $('sys-dot').className = 'mono-status-dot mono-status-dot--danger';
+      }} else if (s.job.status_key === 'tui_status_downloading') {{
+        stBadge.className = 'mono-badge mono-badge--active';
+        shell.setAttribute('status', 'ACTIVE');
+        $('sys-dot').className = 'mono-status-dot mono-status-dot--active';
+      }} else if (s.job.status_key === 'tui_status_complete') {{
+        stBadge.className = 'mono-badge mono-badge--active';
+        shell.setAttribute('status', 'DONE');
+        $('sys-dot').className = 'mono-status-dot mono-status-dot--active';
+      }} else if (s.job.status_key === 'tui_status_fetching' || s.job.status_key === 'tui_status_cancelled') {{
+        stBadge.className = 'mono-badge mono-badge--accent';
+        shell.setAttribute('status', 'WAIT');
+        $('sys-dot').className = 'mono-status-dot mono-status-dot--accent';
+      }} else {{
+        stBadge.className = 'mono-badge';
+        shell.setAttribute('status', 'READY');
+        $('sys-dot').className = 'mono-status-dot mono-status-dot--active';
+      }}
+
+      const barEl = $('dl-bar');
+      if (barEl && 'segments' in barEl) {{
+        const barColor = s.job.status_key === 'tui_status_error' ? '#F25F5C' : '#22C58B';
+        barEl.total = 100;
+        barEl.segments = [[s.job.progress_pct || 0, barColor]];
+      }}
+      $('dl-meta').textContent = `${{Math.round(s.job.progress_pct || 0)}}% • ${{s.job.speed_str}} • ETA: ${{s.job.eta_str}}`;
+
+      const sparkEl = $('dl-spark');
+      if (sparkEl && 'values' in sparkEl) {{
+        sparkEl.values = Array.isArray(s.job.speed_samples) ? s.job.speed_samples : [];
+      }}
+
+      const consoleEl = $('dl-console');
+      if (consoleEl && typeof consoleEl.log === 'function' && Array.isArray(s.logs)) {{
+        const levelMap = {{ ok: 'INFO', info: 'INFO', warn: 'WARN', error: 'ERR' }};
+        for (const entry of s.logs) {{
+          if (entry.id > lastLogId) {{
+            consoleEl.log(`${{entry.ts}} ${{entry.msg}}`, levelMap[entry.level] || 'INFO');
+            lastLogId = entry.id;
+          }}
+        }}
+      }}
+    }}
+
+    async function refreshState() {{
+      try {{
+        const s = await apiGet('/api/state');
+        applyLabelsAndState(s);
+      }} catch (_) {{}}
+    }}
+
+    async function pollLoop() {{
+      await refreshState();
+      const delay = state && state.job && state.job.running ? 450 : 2500;
+      setTimeout(pollLoop, delay);
+    }}
+
+    document.addEventListener('DOMContentLoaded', () => {{
+      document.querySelectorAll('.yt-nav-btn').forEach((btn) => {{
+        btn.addEventListener('click', () => switchView(btn.dataset.view));
+      }});
+
+      document.addEventListener('keydown', (e) => {{
+        const tag = e.target && e.target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+        const viewOrder = ['view-video', 'view-audio', 'view-playlist', 'view-bulk', 'view-history', 'view-settings', 'view-about'];
+        const idx = parseInt(e.key, 10) - 1;
+        if (idx >= 0 && idx < viewOrder.length) switchView(viewOrder[idx]);
+      }});
+
+      $('btn-toggle-expert').addEventListener('click', () => {{
+        const isExpert = window.MonolithWeb && typeof window.MonolithWeb.toggleExpert === 'function'
+          ? window.MonolithWeb.toggleExpert()
+          : document.body.classList.toggle('expert-mode');
+        $('btn-toggle-expert').textContent = isExpert ? t('web_mode_expert') : t('web_mode_standard');
+      }});
+
+      async function persistScale(nextScale) {{
+        syncScaleUI(nextScale);
+        try {{
+          await apiPost('/api/settings', {{ ui_scale: Number(nextScale) }});
+        }} catch (_) {{}}
+      }}
+
+      $('step-ui-scale').addEventListener('monolith:change', (e) => {{
+        if (e.detail && Number.isFinite(e.detail.value)) persistScale(e.detail.value);
+      }});
+      document.querySelectorAll('[data-scale]').forEach((btn) => {{
+        btn.addEventListener('click', () => persistScale(parseFloat(btn.dataset.scale)));
+      }});
+      $('btn-scale-reset').addEventListener('click', () => persistScale(1.0));
+
+      $('audio-fmt').addEventListener('change', updateAudioTagHint);
+
+      $('hist-table').addEventListener('monolith:row-click', (e) => {{
+        const row = e.detail && e.detail.row;
+        if (!row || !row._url) return;
+        if (row._fmt === 'audio') {{
+          $('audio-url').value = row._url;
+          switchView('view-audio');
+        }} else {{
+          $('video-url').value = row._url;
+          switchView('view-video');
+        }}
+        toast(t('tui_history_loaded'), 'ACTIVE');
+      }});
+
+      $('btn-video-fetch').addEventListener('click', async () => {{
+        const res = validateFormEl($('form-video'));
+        if (!res.valid) return;
+        const btn = $('btn-video-fetch');
+        btn.classList.add('is-loading');
+        try {{
+          const info = await apiPost('/api/info', {{ url: $('video-url').value }});
+          cachedVideoTitle = info.title;
+          $('video-title').textContent = info.title;
+          $('vm-ch').textContent = info.uploader;
+          $('vm-dur').textContent = info.duration;
+          $('vm-views').textContent = info.views;
+          $('vm-date').textContent = info.upload_date;
+          const opts = [[t('best_quality'), 'best']];
+          for (const q of (info.available_qualities || [])) {{
+            const br = q.tbr > 1000 ? `${{(q.tbr / 1000).toFixed(1)}} Mbps` : (q.tbr > 0 ? `${{Math.round(q.tbr)}} kbps` : 'N/A');
+            opts.push([`${{q.height}}p (${{br}})`, String(q.height)]);
+          }}
+          populateSelectOptions($('video-quality'), opts, 'best');
+          await refreshState();
+        }} catch (err) {{
+          toast(err.message, 'ERR');
+          await refreshState();
+        }} finally {{
+          btn.classList.remove('is-loading');
+        }}
+      }});
+
+      $('btn-audio-fetch').addEventListener('click', async () => {{
+        const res = validateFormEl($('form-audio'));
+        if (!res.valid) return;
+        const btn = $('btn-audio-fetch');
+        btn.classList.add('is-loading');
+        try {{
+          const info = await apiPost('/api/info', {{ url: $('audio-url').value }});
+          cachedAudioTitle = info.title;
+          $('audio-title').textContent = info.title;
+          $('am-ch').textContent = info.uploader;
+          $('am-dur').textContent = info.duration;
+          $('am-views').textContent = info.views;
+          $('am-date').textContent = info.upload_date;
+          await refreshState();
+        }} catch (err) {{
+          toast(err.message, 'ERR');
+          await refreshState();
+        }} finally {{
+          btn.classList.remove('is-loading');
+        }}
+      }});
+
+      $('form-video').addEventListener('submit', async (e) => {{
+        e.preventDefault();
+        if (!validateFormEl($('form-video')).valid) return;
+        try {{
+          await apiPost('/api/download', {{
+            kind: 'video',
+            url: $('video-url').value,
+            quality: $('video-quality').value,
+            title: cachedVideoTitle,
+          }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('form-audio').addEventListener('submit', async (e) => {{
+        e.preventDefault();
+        if (!validateFormEl($('form-audio')).valid) return;
+        try {{
+          await apiPost('/api/download', {{
+            kind: 'audio',
+            url: $('audio-url').value,
+            audio_format: $('audio-fmt').value,
+            title: cachedAudioTitle,
+          }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-pl-inspect').addEventListener('click', async () => {{
+        if (!validateFormEl($('form-playlist')).valid) return;
+        const btn = $('btn-pl-inspect');
+        btn.classList.add('is-loading');
+        try {{
+          const meta = await apiPost('/api/playlist/inspect', {{ url: $('pl-url').value }});
+          $('pl-info-box').textContent = `${{meta.title}}  •  ${{meta.count}}`;
+          await refreshState();
+        }} catch (err) {{
+          toast(err.message, 'ERR');
+          await refreshState();
+        }} finally {{
+          btn.classList.remove('is-loading');
+        }}
+      }});
+
+      $('form-playlist').addEventListener('submit', async (e) => {{
+        e.preventDefault();
+        if (!validateFormEl($('form-playlist')).valid) return;
+        try {{
+          await apiPost('/api/download', {{
+            kind: 'playlist',
+            url: $('pl-url').value,
+            format_type: $('pl-fmt').value,
+            playlist_start: Number($('step-pl-start').value || 0),
+            playlist_end: Number($('step-pl-end').value || 0),
+          }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-bulk-start').addEventListener('click', async () => {{
+        const bulkTabs = $('bulk-tabs');
+        const activeTab = (bulkTabs && bulkTabs.active) || 'tab-paste';
+        try {{
+          await apiPost('/api/download', {{
+            kind: 'bulk',
+            urls_text: activeTab === 'tab-paste' ? $('bulk-urls').value : '',
+            file_path: activeTab === 'tab-file' ? $('bulk-file').value : '',
+            format_type: $('bulk-fmt').value,
+          }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      ['btn-video-cancel', 'btn-audio-cancel', 'btn-pl-cancel', 'btn-bulk-cancel'].forEach((id) => {{
+        $(id).addEventListener('click', async () => {{
+          try {{ await apiPost('/api/cancel', {{}}); await refreshState(); }}
+          catch (err) {{ toast(err.message, 'ERR'); }}
+        }});
+      }});
+
+      $('btn-hist-refresh').addEventListener('click', refreshState);
+      $('btn-hist-clear').addEventListener('click', async () => {{
+        const ok = await confirmAction({{
+          title: t('web_confirm_clear_title'),
+          message: t('clear_history_prompt'),
+          confirmText: t('tui_btn_clear_history'),
+          cancelText: t('tui_btn_cancel'),
+          danger: true,
+        }});
+        if (!ok) return;
+        try {{
+          await apiPost('/api/history/clear', {{}});
+          lastHistorySig = '';
+          toast(t('history_cleared'), 'ACTIVE');
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-set-path').addEventListener('click', async () => {{
+        try {{
+          await apiPost('/api/settings', {{ download_path: $('set-path').value }});
+          toast(t('settings_saved'), 'ACTIVE');
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('set-lang').addEventListener('change', async () => {{
+        try {{
+          await apiPost('/api/settings', {{ language: $('set-lang').value }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('set-meta').addEventListener('change', async () => {{
+        try {{
+          await apiPost('/api/settings', {{ embed_metadata: $('set-meta').checked }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('set-autoupd').addEventListener('change', async () => {{
+        try {{
+          await apiPost('/api/settings', {{ auto_check_updates: $('set-autoupd').checked }});
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('set-cookie-src').addEventListener('change', () => {{
+        $('cookie-file-wrap').classList.toggle('yt-hidden', $('set-cookie-src').value !== 'file');
+      }});
+
+      $('btn-set-cookies').addEventListener('click', async () => {{
+        try {{
+          await apiPost('/api/settings', {{
+            cookie_source: $('set-cookie-src').value,
+            cookie_file: $('set-cookie-file').value,
+          }});
+          toast(t('tui_cookie_saved_short'), 'ACTIVE');
+          await refreshState();
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-set-ui-switch').addEventListener('click', async () => {{
+        const target = $('set-ui-mode').value;
+        try {{
+          const res = await apiPost('/api/settings', {{ ui_mode: target, switch_now: target !== 'web' }});
+          if (res.switching_to) {{
+            toast(t('web_switching_ui').replace('{{}}', target), 'WARN');
+            $('shell').setAttribute('status', 'SWITCHING');
+          }} else {{
+            toast(t('settings_saved'), 'ACTIVE');
+          }}
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-check-libs').addEventListener('click', async () => {{
+        const btn = $('btn-check-libs');
+        btn.classList.add('is-loading');
+        try {{ await apiPost('/api/updates/check', {{ target: 'libs' }}); await refreshState(); }}
+        catch (err) {{ toast(err.message, 'ERR'); }}
+        finally {{ btn.classList.remove('is-loading'); }}
+      }});
+
+      $('btn-check-app').addEventListener('click', async () => {{
+        const btn = $('btn-check-app');
+        btn.classList.add('is-loading');
+        try {{ await apiPost('/api/updates/check', {{ target: 'app' }}); await refreshState(); }}
+        catch (err) {{ toast(err.message, 'ERR'); }}
+        finally {{ btn.classList.remove('is-loading'); }}
+      }});
+
+      $('btn-apply-app').addEventListener('click', async () => {{
+        try {{
+          await apiPost('/api/updates/apply', {{ target: 'app' }});
+          toast(t('updating_app'), 'WARN');
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-apply-libs').addEventListener('click', async () => {{
+        try {{
+          await apiPost('/api/updates/apply', {{ target: 'libs' }});
+          toast(t('updating_libs'), 'WARN');
+        }} catch (err) {{ toast(err.message, 'ERR'); }}
+      }});
+
+      $('btn-shutdown').addEventListener('click', async () => {{
+        const ok = await confirmAction({{
+          title: t('web_confirm_shutdown_title'),
+          message: t('web_confirm_shutdown_msg'),
+          confirmText: t('web_btn_shutdown'),
+          cancelText: t('tui_btn_cancel'),
+          danger: true,
+        }});
+        if (!ok) return;
+        try {{
+          await apiPost('/api/shutdown', {{}});
+          toast(t('confirm_exit'), 'WARN');
+          $('shell').setAttribute('status', 'STOPPED');
+        }} catch (_) {{}}
+      }});
+
+      pollLoop();
+    }});
+  }})();
+  </script>
+</body>
+</html>
+"""
+
+
+def _make_monolith_web_handler(controller):
+    """Build an HTTP request handler bound to a _MonolithWebController instance."""
+    static_root = controller.static_dir.resolve() if controller.static_dir is not None else None
+
+    class MonolithWebHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_bytes(self, status, body, content_type, extra_headers=None):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status, data):
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+        def _read_json_body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length") from exc
+            if length < 0 or length > 1024 * 1024:
+                raise ValueError("Request body too large")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("Invalid JSON payload") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
+
+        def _verify_token(self):
+            hdr = self.headers.get("X-Monolith-Token") or ""
+            return secrets.compare_digest(hdr, controller.api_token)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if path in ("/", "/index.html"):
+                html = build_monolith_web_html(controller).encode("utf-8")
+                self._send_bytes(200, html, "text/html; charset=utf-8")
+                return
+
+            if path.startswith("/monolith/"):
+                rel = urllib.parse.unquote(path[len("/monolith/"):]).lstrip("/")
+                if not rel or "\x00" in rel or ".." in Path(rel).parts:
+                    self._send_json(403, {"error": "Forbidden asset path"})
+                    return
+                if static_root is None:
+                    if rel == "monolith.css":
+                        self._send_bytes(200, _MONOLITH_FALLBACK_CSS.encode("utf-8"), "text/css; charset=utf-8")
+                        return
+                    if rel == "monolith.js":
+                        self._send_bytes(200, _MONOLITH_FALLBACK_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+                        return
+                    self._send_json(404, {"error": "Not found"})
+                    return
+
+                candidate = (static_root / rel).resolve()
+                if not candidate.is_relative_to(static_root):
+                    self._send_json(403, {"error": "Forbidden asset path"})
+                    return
+                if not candidate.is_file():
+                    self._send_json(404, {"error": "Not found"})
+                    return
+
+                ext = candidate.suffix.lower()
+                mime_overrides = {
+                    ".css": "text/css; charset=utf-8",
+                    ".js": "application/javascript; charset=utf-8",
+                    ".mjs": "application/javascript; charset=utf-8",
+                    ".ttf": "font/ttf",
+                    ".otf": "font/otf",
+                    ".woff2": "font/woff2",
+                    ".svg": "image/svg+xml",
+                    ".txt": "text/plain; charset=utf-8",
+                    ".json": "application/json; charset=utf-8",
+                }
+                ctype = mime_overrides.get(ext)
+                if not ctype:
+                    guessed, _ = mimetypes.guess_type(str(candidate))
+                    if guessed and (guessed.startswith("text/") or guessed == "application/javascript"):
+                        ctype = f"{guessed}; charset=utf-8"
+                    else:
+                        ctype = guessed or "application/octet-stream"
+                extra = {"Cache-Control": "public, max-age=3600"} if rel.startswith("fonts/") else None
+                with open(candidate, "rb") as handle:
+                    self._send_bytes(200, handle.read(), ctype, extra_headers=extra)
+                return
+
+            if path == "/api/state":
+                self._send_json(200, controller.snapshot())
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not path.startswith("/api/"):
+                self._send_json(404, {"error": "Not found"})
+                return
+            if not self._verify_token():
+                self._send_json(403, {"error": "Invalid session token"})
+                return
+            try:
+                payload = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            try:
+                if path == "/api/info":
+                    self._send_json(200, controller.fetch_info(payload.get("url", "")))
+                elif path == "/api/playlist/inspect":
+                    self._send_json(200, controller.inspect_playlist(payload.get("url", "")))
+                elif path == "/api/download":
+                    self._send_json(200, controller.start_download(payload))
+                elif path == "/api/cancel":
+                    self._send_json(200, controller.cancel_job())
+                elif path == "/api/history/clear":
+                    controller.backend.clear_history()
+                    controller.add_log(controller._t("history_cleared"), level="warn")
+                    self._send_json(200, {"cleared": True})
+                elif path == "/api/settings":
+                    self._send_json(200, controller.update_settings(payload))
+                elif path == "/api/updates/check":
+                    target = str(payload.get("target") or "all")
+                    threading.Thread(
+                        target=controller.check_updates,
+                        args=(target, False),
+                        daemon=True,
+                    ).start()
+                    self._send_json(200, {"checking": True})
+                elif path == "/api/updates/apply":
+                    self._send_json(200, controller.apply_update(str(payload.get("target") or "")))
+                elif path == "/api/shutdown":
+                    self._send_json(200, {"stopping": True})
+                    controller.request_shutdown()
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(409, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+    return MonolithWebHandler
+
+
+class _MonolithHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def create_monolith_web_server(backend, host="127.0.0.1", port=DEFAULT_WEB_PORT):
+    """Create and bind the local Monolith Web UI HTTP server without blocking."""
+    controller = _MonolithWebController(backend)
+    handler_cls = _make_monolith_web_handler(controller)
+
+    candidate_ports = [0] if port == 0 else list(range(port, port + 11)) + [0]
+    last_exc = None
+    server = None
+    for candidate in candidate_ports:
+        try:
+            server = _MonolithHTTPServer((host, candidate), handler_cls)
+            break
+        except OSError as exc:
+            last_exc = exc
+            continue
+    if server is None:
+        raise last_exc or OSError("Failed to bind Monolith Web UI HTTP server")
+
+    controller.server = server
+    return server, controller
+
+
+def launch_monolith_web(backend, port=DEFAULT_WEB_PORT, open_browser=True):
+    """Launch the local Monolith v2 Web UI HTTP server and return any exit action."""
+    server, controller = create_monolith_web_server(backend, host="127.0.0.1", port=port)
+    bound_port = server.server_address[1]
+    url = f"http://127.0.0.1:{bound_port}/"
+
+    backend.clear_screen()
+    backend.show_header()
+    backend.print_color(f"✔ {backend._t('web_server_started').format(url)}", "green", bold=True)
+    fw_msg = backend._t("web_framework_loaded") if controller.static_dir else backend._t("web_framework_fallback")
+    backend.print_color(f"ℹ {fw_msg}", "cyan")
+    backend.print_color(f"ℹ {backend._t('web_server_stop_hint')}", "yellow")
+
+    if backend.auto_check_updates and not backend._startup_checked:
+        backend._startup_checked = True
+        controller.run_startup_check()
+
+    if open_browser:
+        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        controller.cancel_event.set()
+    finally:
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    return controller.exit_action
 
 
 def parse_cli_args(argv=None):
@@ -3801,6 +6762,28 @@ def parse_cli_args(argv=None):
         "--tui",
         action="store_true",
         help="Launch full-screen Monolith v2 TUI for this session",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Launch local Monolith v2 Web UI in browser for this session",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_WEB_PORT,
+        help=f"Port for local Web UI server (default: {DEFAULT_WEB_PORT})",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not automatically open the browser in --web mode",
+    )
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=None,
+        help="UI scale factor for Web UI (0.75 to 2.0, default: saved setting)",
     )
     parser.add_argument(
         "--no-update-check",
@@ -3832,16 +6815,38 @@ def main(argv=None):
         ensure_dependencies(require_textual=False)
         _load_third_party_modules()
         cookie_file = normalize_user_path(args.cookies) if args.cookies else None
-        cli_ui_mode = "classic" if args.classic else ("monolith" if args.tui else None)
+        cli_ui_mode = (
+            "web"
+            if args.web
+            else ("monolith" if args.tui else ("classic" if args.classic else None))
+        )
         app = TerminalYouTubeDownloader(
             auto_check_updates=False if args.no_update_check else None,
             cookie_browser=args.cookies_from_browser,
             cookie_file=cookie_file,
             ui_mode=cli_ui_mode,
+            ui_scale=args.scale,
         )
         active_mode = cli_ui_mode or app.ui_mode
 
         while True:
+            if active_mode == "web":
+                exit_action = launch_monolith_web(
+                    app,
+                    port=args.port,
+                    open_browser=not args.no_browser,
+                )
+                if isinstance(exit_action, tuple) and len(exit_action) == 2:
+                    action_name, payload = exit_action
+                    if action_name == "switch_ui" and payload in VALID_UI_MODES:
+                        active_mode = payload
+                        continue
+                    if action_name == "apply_app_update":
+                        app.apply_app_update(payload)
+                    elif action_name == "apply_lib_updates":
+                        app.apply_updates(payload)
+                return 0
+
             if active_mode == "monolith":
                 if not TEXTUAL_AVAILABLE:
                     ensure_dependencies(require_textual=True)
@@ -3863,11 +6868,18 @@ def main(argv=None):
                         app.apply_updates(payload)
                     elif action_name == "install_system":
                         app.install_to_system()
+                    elif action_name == "uninstall_system":
+                        app.uninstall_from_system()
                 return 0
 
             classic_action = app.run()
-            if isinstance(classic_action, tuple) and classic_action == ("switch_ui", "monolith"):
-                active_mode = "monolith"
+            if (
+                isinstance(classic_action, tuple)
+                and len(classic_action) == 2
+                and classic_action[0] == "switch_ui"
+                and classic_action[1] in VALID_UI_MODES
+            ):
+                active_mode = classic_action[1]
                 continue
             return 0
     except KeyboardInterrupt:

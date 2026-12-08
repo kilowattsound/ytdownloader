@@ -10,7 +10,7 @@ A terminal-based YouTube downloader built with **Pure Python**, featuring a full
 
 ## ✨ Key Features
 
-*   **🖥️ Monolith v2 Terminal UI**: Full-screen instrument dashboard with the Monolith v2 palette (`#0B0D11` / `#13161D` / `#F5A524` / `#22C58B` / `#38BDF8`), segmented progress bar, live speed sparkline, and collapsible telemetry log — plus `--classic` scrolling mode.
+*   **🖥️ Three Interface Modes**: Choose **Classic (Rich)** (default), **Monolith TUI (`textual`)**, or **Monolith Web UI** (local browser workbench with live UI scaling `0.75×–2.0×`, Expert telemetry mode, searchable history table, and playlist range controls) in **Settings → Interface Mode** — `youtube` launches whichever mode you selected in Settings, or override per session with `--classic`, `--tui`, or `--web`.
 *   **⚡ Dynamic Quality Selection**: Fetches available resolutions (4K, 2K, 1080p, etc.) with **actual bitrates** displayed in the menu.
 *   **🌍 Multilingual Support**: Localized in **English** and **Russian**.
 *   **📦 Self-Managed or Pip-Installable**: Automatically checks for required libraries (`yt-dlp`, `rich`, `textual`, `static-ffmpeg`, `mutagen`) or installs cleanly via `pip` / `pipx`.
@@ -58,14 +58,18 @@ Once installed, launch from anywhere:
 ```bash
 youtube
 youtube --tui
+youtube --web
+youtube --web --port 9000 --no-browser --scale 1.25
 youtube --classic
 youtube --version
 youtube --no-update-check
 ```
 
 ### Interface Modes
--   **Classic (Rich)** is enabled by default.
--   Switch anytime between **Classic (Rich)** and **Monolith TUI (Textual)** under **Settings → Interface Mode** (or launch with `youtube --tui`).
+-   By default, `youtube` starts whichever mode you saved under **Settings → Interface Mode** (**Classic (Rich)** on first run).
+-   Switch anytime between **Classic (Rich)**, **Monolith TUI (Textual)**, and **Monolith Web UI (Browser)** in **Settings → Interface Mode**.
+-   Override for a single session using `youtube --classic`, `youtube --tui`, or `youtube --web` (optionally with `--port <PORT>`, `--no-browser`, and `--scale <0.75..2.0>`).
+-   In **Monolith Web UI**, you can scale the interface live (`0.75×–2.0×`), toggle **Mode: Expert** for system CPU/RAM telemetry and playlist item range (`Start #` / `End #`), and search or click rows in the **Download History** table to reload URLs.
 
 ### TUI Keyboard Shortcuts
 -   `F1`–`F7`: Switch views (Video, Audio, Playlist, Bulk, History, Settings, About)

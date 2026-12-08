@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ytdownloader"
-version = "2.4.0"
-description = "A terminal-based YouTube downloader powered by yt-dlp, Rich, and Textual"
+version = "2.6.0"
+description = "A YouTube downloader with Classic, Monolith TUI, and Monolith Web UI powered by yt-dlp, Rich, and Textual"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
